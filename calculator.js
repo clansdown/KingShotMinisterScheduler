@@ -24,14 +24,21 @@ const CSV_HEADER_TEMPLATE = [
 ];
 
 /**
+ * @typedef {Object} AllianceRecord
+ * @property {string} id - Sequential immutable alliance ID.
+ * @property {string} name - Alliance display name.
+ */
+
+/**
  * @typedef {Object} PlayerObject
+ * @property {string} id - Sequential immutable player ID.
  * @property {string} player - Player's name.
- * @property {string} alliance - Player's alliance name.
- * @property {number} [generalSpeedups] - Number of general speedups (converted to number).
+ * @property {string} allianceId - Alliance ID reference.
+ * @property {number} [generalSpeedups] - Number of general speedups (raw, converted to number).
  * @property {string} [generalUsedFor] - Comma-separated categories for general speedups.
- * @property {number} soldierTraining - Base soldier training speedups (converted to number).
- * @property {number} construction - Base construction speedups (converted to number).
- * @property {number} research - Base research speedups (converted to number).
+ * @property {number} soldierTraining - Base soldier training speedups (raw, converted to number).
+ * @property {number} construction - Base construction speedups (raw, converted to number).
+ * @property {number} research - Base research speedups (raw, converted to number).
  * @property {number} truegoldPieces - Number of TrueGold pieces (converted to number).
  * @property {number} temperedTrueGold - Number of Tempered TrueGold items (converted to number, default 0).
  * @property {number} trueGoldDust - Number of TrueGold Dust items (converted to number, default 0).
@@ -51,8 +58,7 @@ const CSV_HEADER_TEMPLATE = [
  * @typedef {Object} Appointment
  * @property {string} start - Slot start time in HH:MM.
  * @property {string} end - Slot end time in HH:MM.
- * @property {string} alliance - Player's alliance.
- * @property {string} player - Player's name.
+ * @property {string} playerId - ID of the assigned player.
  * @property {string|number} speedups - Speedup info (string for ministers, number for advisors).
  * @property {number} truegold - TrueGold pieces.
  * @property {number} temperedTrueGold - Tempered TrueGold count.
@@ -61,7 +67,7 @@ const CSV_HEADER_TEMPLATE = [
 
 /**
  * @typedef {Object} PlayerAssignments
- * @property {Object<string, {ministerAssigned: boolean, advisorAssigned: boolean}>} - Keys are player IDs (alliance/player), values are assignment status.
+ * @property {Object<string, {ministerAssigned: boolean, advisorAssigned: boolean}>} - Legacy map keyed by alliance/player.
  */
 
 /**
@@ -71,8 +77,7 @@ const CSV_HEADER_TEMPLATE = [
 
 /**
  * @typedef {Object} WaitingPlayer
- * @property {string} alliance - Player's alliance.
- * @property {string} player - Player's name.
+ * @property {string} playerId - ID of the waiting player.
  * @property {{soldier: number, construction: number, research: number}} speedups - Post-distribution speedups.
  * @property {number} truegold - TrueGold pieces.
  * @property {number} temperedTrueGold - Tempered TrueGold count.
@@ -82,12 +87,16 @@ const CSV_HEADER_TEMPLATE = [
 
 /**
  * @typedef {Object} SchedulerData
- * @property {Array<PlayerObject>} rawPlayers - The initial parsed data from the CSV file, before any processing.
- * @property {Array<PlayerObject>} processedPlayers - The player data after distributing general speedups.
+ * @property {number} schemaVersion - Persisted data schema version.
+ * @property {Object<string, AllianceRecord>} alliances - Alliance table keyed by alliance ID.
+ * @property {Object<string, PlayerObject>} players - Canonical raw player table keyed by player ID.
+ * @property {number} nextAllianceId - Next sequential alliance ID counter.
+ * @property {number} nextPlayerId - Next sequential player ID counter.
+ * @property {Array<PlayerObject>} processedPlayers - Derived in-memory processed players (never persisted).
  * @property {Assignments} assignments - The generated schedule assignments.
- * @property {Object<string, {ministerAssigned: boolean, advisorAssigned: boolean}>} playerAssignments - Tracking of assigned players.
  * @property {Object<number, Array<WaitingPlayer>>} waitingLists - Waiting list per day (keys: 1, 2, 4, 5).
- * @property {Array<PlayerObject>} filteredOut - List of players filtered out due to insufficient speedup days.
+ * @property {Array<string>} filteredOutPlayerIds - IDs of players filtered out due to insufficient speedup days.
+ * @property {Object<number, {ministers: Array<Appointment>, advisors: Array<Appointment>}>} [playerAssignments] - Legacy tracking map.
  * @property {number} minDays - The minimum speedup days threshold used for processing.
  * @property {number} creationTimeMS - Creation timestamp in epoch milliseconds.
  * @property {number} lastModifiedTimeMS - Last modification timestamp in epoch milliseconds.
@@ -98,16 +107,22 @@ const CSV_HEADER_TEMPLATE = [
  * @property {Array<string>} errors - Array of error messages for user display.
  */
 
+const DATA_SCHEMA_VERSION = 2;
+
 /**
  * Global object to hold all application data.
  * @type {SchedulerData}
  */
 const schedulerData = {
-    rawPlayers: [],
+    schemaVersion: DATA_SCHEMA_VERSION,
+    alliances: {},
+    players: {},
+    nextAllianceId: 1,
+    nextPlayerId: 1,
     processedPlayers: [],
     assignments: { 1: {ministers: [], advisors: []}, 2: {ministers: [], advisors: []}, 3: {ministers: [], advisors: []}, 4: {ministers: [], advisors: []}, 5: {ministers: [], advisors: []} },
     waitingLists: { 1: [], 2: [], 4: [], 5: [] },
-    filteredOut: [],
+    filteredOutPlayerIds: [],
     errors: [],
     constructionAssignments: {},
     researchAssignments: {},
@@ -139,6 +154,332 @@ function addError(errorMessage) {
  */
 function clearErrors() {
     schedulerData.errors = [];
+}
+
+/* Player and Alliance Table Helpers */
+
+/**
+ * Gets an alliance record by ID.
+ * @param {string} allianceId - Alliance ID.
+ * @returns {AllianceRecord|null} Alliance record or null.
+ */
+function getAllianceRecord(allianceId) {
+    if (!allianceId) return null;
+    return schedulerData.alliances[allianceId] || null;
+}
+
+/**
+ * Gets a canonical player record by ID.
+ * @param {string} playerId - Player ID.
+ * @returns {PlayerObject|null} Player record or null.
+ */
+function getPlayerRecord(playerId) {
+    if (!playerId) return null;
+    return schedulerData.players[playerId] || null;
+}
+
+/**
+ * Gets an alliance name by ID.
+ * @param {string} allianceId - Alliance ID.
+ * @returns {string} Alliance name, or 'Unknown' if the record is missing.
+ */
+function getAllianceName(allianceId) {
+    const alliance = getAllianceRecord(allianceId);
+    return alliance ? alliance.name : 'Unknown';
+}
+
+/**
+ * Gets an alliance control label, showing a placeholder for an empty legacy name.
+ * @param {string} allianceId - Alliance ID.
+ * @returns {string} Display label for controls.
+ */
+function getFormattedAllianceLabel(allianceId) {
+    const allianceName = getAllianceName(allianceId);
+    return allianceName === '' ? '(No Alliance)' : allianceName;
+}
+
+/**
+ * Gets a player name by ID from the canonical table.
+ * @param {string} playerId - Player ID.
+ * @returns {string} Player name, or 'Unknown' if the record is missing.
+ */
+function getPlayerName(playerId) {
+    const player = getPlayerRecord(playerId);
+    return player ? player.player : 'Unknown';
+}
+
+/**
+ * Formats a player reference as [Alliance]Player using canonical tables.
+ * @param {string} playerId - Player ID.
+ * @returns {string} Display string for the player.
+ */
+function getPlayerDisplayName(playerId) {
+    const player = getPlayerRecord(playerId);
+    if (!player) return '[Unknown]Unknown';
+    return `[${getAllianceName(player.allianceId)}]${player.player}`;
+}
+
+/**
+ * Formats an appointment line using the appointment's current player name and alliance.
+ * @param {Appointment} appointment - Appointment object with playerId.
+ * @returns {string} Formatted line like "12:00 [Alliance]Player".
+ */
+function formatAppointmentLine(appointment) {
+    return `${appointment.start} ${getPlayerDisplayName(appointment.playerId)}`;
+}
+
+/**
+ * Returns all canonical player records in creation order.
+ * @returns {Array<PlayerObject>} Array of canonical player records.
+ */
+function getAllPlayers() {
+    return Object.values(schedulerData.players).sort((a, b) => Number(a.id) - Number(b.id));
+}
+
+/**
+ * Returns all alliances sorted by name.
+ * @returns {Array<AllianceRecord>} Array of alliance records.
+ */
+function getAllianceList() {
+    return Object.values(schedulerData.alliances).sort((a, b) => {
+        const nameCompare = (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' });
+        return nameCompare !== 0 ? nameCompare : Number(a.id) - Number(b.id);
+    });
+}
+
+/**
+ * Gets a processed working player by ID.
+ * @param {string} playerId - Player ID.
+ * @returns {PlayerObject|null} Processed player or null.
+ */
+function getProcessedPlayerById(playerId) {
+    if (!playerId) return null;
+    return schedulerData.processedPlayers.find(player => player.id === playerId) || null;
+}
+
+/**
+ * Builds processed player working copies from the canonical raw player table.
+ * @returns {Array<PlayerObject>} Processed player copies with general speedups allocated.
+ */
+function buildProcessedPlayers() {
+    return getAllPlayers().map(rawPlayer => {
+        const processedPlayer = {
+            ...rawPlayer,
+            availableTimeRanges: (rawPlayer.availableTimeRanges || []).map(range => ({
+                start: range.start,
+                end: range.end
+            }))
+        };
+        if (!processedPlayer[GENERAL_USED_FOR]) {
+            processedPlayer[GENERAL_USED_FOR] = '';
+        }
+        allocateGeneralSpeedups(processedPlayer);
+        return processedPlayer;
+    });
+}
+
+/**
+ * Rebuilds the derived processedPlayers cache from canonical player records.
+ * @returns {void}
+ */
+function refreshProcessedPlayers() {
+    schedulerData.processedPlayers = buildProcessedPlayers();
+}
+
+/**
+ * Finds an alliance ID by exact trimmed name.
+ * @param {string} name - Alliance name.
+ * @returns {string|null} Alliance ID or null.
+ */
+function findAllianceIdByName(name) {
+    const normalizedName = (name || '').trim();
+    const alliance = Object.values(schedulerData.alliances).find(record => (record.name || '').trim() === normalizedName);
+    return alliance ? alliance.id : null;
+}
+
+/**
+ * Creates and stores a new alliance record with the next sequential ID.
+ * @param {string} name - Alliance name.
+ * @returns {string} New alliance ID.
+ */
+function createAllianceRecord(name) {
+    const allianceId = String(schedulerData.nextAllianceId);
+    schedulerData.nextAllianceId += 1;
+    schedulerData.alliances[allianceId] = { id: allianceId, name: (name || '').trim() };
+    return allianceId;
+}
+
+/**
+ * Finds an alliance by name or creates it when missing.
+ * @param {string} name - Alliance name.
+ * @returns {string} Alliance ID.
+ */
+function getOrCreateAllianceId(name) {
+    const existingId = findAllianceIdByName(name);
+    return existingId || createAllianceRecord(name);
+}
+
+/**
+ * Builds a canonical raw player record with a specific ID and alliance ID.
+ * @param {string} playerId - Player ID to assign.
+ * @param {string} allianceId - Alliance ID reference.
+ * @param {Object} rawFields - Player fields using CSV normalized keys.
+ * @returns {PlayerObject} Canonical player record.
+ */
+function buildCanonicalPlayerRecord(playerId, allianceId, rawFields) {
+    return {
+        id: playerId,
+        [PLAYER]: (rawFields[PLAYER] || '').trim(),
+        allianceId: allianceId,
+        [GENERAL_SPEEDUPS]: rawFields[GENERAL_SPEEDUPS] || 0,
+        [GENERAL_USED_FOR]: rawFields[GENERAL_USED_FOR] || '',
+        [SOLDIER_TRAINING]: rawFields[SOLDIER_TRAINING] || 0,
+        [CONSTRUCTION]: rawFields[CONSTRUCTION] || 0,
+        [RESEARCH]: rawFields[RESEARCH] || 0,
+        [TRUEGOLD_PIECES]: rawFields[TRUEGOLD_PIECES] || 0,
+        [TEMPERED_TRUEGOLD]: rawFields[TEMPERED_TRUEGOLD] || 0,
+        [TRUEGOLD_DUST]: rawFields[TRUEGOLD_DUST] || 0,
+        [TIME_SLOT_START_UTC]: rawFields[TIME_SLOT_START_UTC] || '00:00',
+        [TIME_SLOT_END_UTC]: rawFields[TIME_SLOT_END_UTC] || '23:59',
+        [ALL_TIMES]: rawFields[ALL_TIMES] || '',
+        availableTimeRanges: rawFields.availableTimeRanges || []
+    };
+}
+
+/**
+ * Creates and stores a canonical raw player record with the next sequential ID.
+ * @param {Object} rawFields - Player fields using CSV normalized keys.
+ * @param {string} allianceId - Alliance ID reference.
+ * @returns {PlayerObject} New player record.
+ */
+function createPlayerRecord(rawFields, allianceId) {
+    const playerId = String(schedulerData.nextPlayerId);
+    schedulerData.nextPlayerId += 1;
+    return buildCanonicalPlayerRecord(playerId, allianceId, rawFields);
+}
+
+/**
+ * Inserts a canonical player record into the player table.
+ * @param {PlayerObject} playerRecord - Player record with an ID.
+ * @returns {void}
+ */
+function insertPlayerRecord(playerRecord) {
+    schedulerData.players[playerRecord.id] = playerRecord;
+}
+
+/**
+ * Updates a canonical player record while preserving its ID.
+ * @param {string} playerId - Player ID.
+ * @param {Object} rawFields - Updated fields using CSV normalized keys.
+ * @param {string} allianceId - Alliance ID reference.
+ * @returns {PlayerObject|null} Updated player record or null.
+ */
+function updatePlayerRecord(playerId, rawFields, allianceId) {
+    const player = getPlayerRecord(playerId);
+    if (!player) return null;
+    player[PLAYER] = (rawFields[PLAYER] || '').trim();
+    player.allianceId = allianceId;
+    player[GENERAL_SPEEDUPS] = rawFields[GENERAL_SPEEDUPS] || 0;
+    player[GENERAL_USED_FOR] = rawFields[GENERAL_USED_FOR] || '';
+    player[SOLDIER_TRAINING] = rawFields[SOLDIER_TRAINING] || 0;
+    player[CONSTRUCTION] = rawFields[CONSTRUCTION] || 0;
+    player[RESEARCH] = rawFields[RESEARCH] || 0;
+    player[TRUEGOLD_PIECES] = rawFields[TRUEGOLD_PIECES] || 0;
+    player[TEMPERED_TRUEGOLD] = rawFields[TEMPERED_TRUEGOLD] || 0;
+    player[TRUEGOLD_DUST] = rawFields[TRUEGOLD_DUST] || 0;
+    player[TIME_SLOT_START_UTC] = rawFields[TIME_SLOT_START_UTC] || '00:00';
+    player[TIME_SLOT_END_UTC] = rawFields[TIME_SLOT_END_UTC] || '23:59';
+    player[ALL_TIMES] = rawFields[ALL_TIMES] || '';
+    player.availableTimeRanges = rawFields.availableTimeRanges || [];
+    return player;
+}
+
+/**
+ * Renames a player in the canonical table.
+ * @param {string} playerId - Player ID.
+ * @param {string} newName - New trimmed player name.
+ * @returns {boolean} True if the player was found and renamed.
+ */
+function renamePlayerRecord(playerId, newName) {
+    const player = getPlayerRecord(playerId);
+    if (!player) return false;
+    player[PLAYER] = newName;
+    return true;
+}
+
+/**
+ * Renames an alliance in the canonical table.
+ * @param {string} allianceId - Alliance ID.
+ * @param {string} newName - New trimmed alliance name.
+ * @returns {boolean} True if the alliance was found and renamed.
+ */
+function renameAllianceRecord(allianceId, newName) {
+    const alliance = getAllianceRecord(allianceId);
+    if (!alliance) return false;
+    alliance.name = newName;
+    return true;
+}
+
+/**
+ * Finds another player with the same alliance and name.
+ * @param {string} allianceId - Target alliance ID.
+ * @param {string} playerName - Target player name.
+ * @param {string} [excludePlayerId] - Player ID to exclude from the search.
+ * @returns {PlayerObject|null} Duplicate player record or null.
+ */
+function findDuplicatePlayer(allianceId, playerName, excludePlayerId) {
+    const normalizedName = (playerName || '').trim();
+    return getAllPlayers().find(player => (
+        player.id !== excludePlayerId &&
+        player.allianceId === allianceId &&
+        (player.player || '').trim() === normalizedName
+    )) || null;
+}
+
+/**
+ * Finds another alliance with the same trimmed name.
+ * @param {string} allianceName - Target alliance name.
+ * @param {string} [excludeAllianceId] - Alliance ID to exclude from the search.
+ * @returns {AllianceRecord|null} Duplicate alliance record or null.
+ */
+function findDuplicateAlliance(allianceName, excludeAllianceId) {
+    const normalizedName = (allianceName || '').trim();
+    return getAllianceList().find(alliance => (
+        alliance.id !== excludeAllianceId &&
+        (alliance.name || '').trim() === normalizedName
+    )) || null;
+}
+
+/**
+ * Removes every schedule/waiting/filtered/tracking reference to a player ID.
+ * @param {string} playerId - Player ID to purge.
+ * @returns {void}
+ */
+function purgePlayerReferences(playerId) {
+    [1, 2, 3, 4, 5].forEach(day => {
+        if (!schedulerData.assignments[day]) return;
+        schedulerData.assignments[day].ministers = schedulerData.assignments[day].ministers.filter(appointment => appointment.playerId !== playerId);
+        schedulerData.assignments[day].advisors = schedulerData.assignments[day].advisors.filter(appointment => appointment.playerId !== playerId);
+    });
+    Object.keys(schedulerData.waitingLists).forEach(day => {
+        schedulerData.waitingLists[day] = schedulerData.waitingLists[day].filter(waitingPlayer => waitingPlayer.playerId !== playerId);
+    });
+    schedulerData.filteredOutPlayerIds = schedulerData.filteredOutPlayerIds.filter(id => id !== playerId);
+    delete schedulerData.constructionAssignments[playerId];
+    delete schedulerData.researchAssignments[playerId];
+    delete schedulerData.trainingAssignments[playerId];
+}
+
+/**
+ * Deletes a player record and purges all references to it.
+ * @param {string} playerId - Player ID to delete.
+ * @returns {boolean} True if the player existed.
+ */
+function deletePlayerRecord(playerId) {
+    if (!getPlayerRecord(playerId)) return false;
+    delete schedulerData.players[playerId];
+    purgePlayerReferences(playerId);
+    return true;
 }
 
 /**
@@ -190,6 +531,28 @@ function getTotalAvailableMinutes(player) {
  */
 function getAllSpeedupsSum(player) {
     return (player[SOLDIER_TRAINING] || 0) + (player[CONSTRUCTION] || 0) + (player[RESEARCH] || 0);
+}
+
+/**
+ * Creates a waiting-list snapshot from a processed player working copy.
+ * @param {PlayerObject} player - Processed player object.
+ * @returns {WaitingPlayer} Waiting-player snapshot referencing the player ID.
+ */
+function createWaitingPlayerRecord(player) {
+    return {
+        playerId: player.id,
+        speedups: {
+            soldier: Math.round(player[SOLDIER_TRAINING]),
+            construction: Math.round(player[CONSTRUCTION]),
+            research: Math.round(player[RESEARCH])
+        },
+        truegold: Math.round(player[TRUEGOLD_PIECES]),
+        temperedTrueGold: Math.round(player[TEMPERED_TRUEGOLD]) || 0,
+        trueGoldDust: Math.round(player[TRUEGOLD_DUST]) || 0,
+        timeSlots: (player.availableTimeRanges || []).length > 0
+            ? player.availableTimeRanges.map(range => `${range.start}-${range.end}`).join(', ')
+            : 'No available ranges'
+    };
 }
 
 /**
@@ -325,7 +688,7 @@ function assignInitialMinisters(day, players, speedupProp, assignmentFlag, sched
     // Let's filter unscheduled first.
     for (let i = unscheduled.length - 1; i >= 0; i--) {
         const p = unscheduled[i];
-        if (schedulerData[assignmentFlag][`${p[PLAYER]}-${p[ALLIANCE]}`]) {
+        if (schedulerData[assignmentFlag][p.id]) {
             unscheduled.splice(i, 1);
         }
     }
@@ -345,8 +708,7 @@ function assignInitialMinisters(day, players, speedupProp, assignmentFlag, sched
          const appointment = {
             start: slot.start,
             end: slot.end,
-            alliance: player[ALLIANCE],
-            player: player[PLAYER],
+            playerId: player.id,
             speedups: `${Math.round(player[speedupProp])}`,
             truegold: player[TRUEGOLD_PIECES],
             temperedTrueGold: player[TEMPERED_TRUEGOLD] || 0,
@@ -354,25 +716,12 @@ function assignInitialMinisters(day, players, speedupProp, assignmentFlag, sched
             rawSpeedup: player[speedupProp] 
         };
         schedulerData.assignments[day].ministers.push(appointment);
-        const playerId = `${player[PLAYER]}-${player[ALLIANCE]}`;
-        schedulerData[assignmentFlag][playerId] = true;
+        schedulerData[assignmentFlag][player.id] = true;
         taken.add(slot.start);
     });
 
     // Add remaining unscheduled to day's waiting list
-    schedulerData.waitingLists[day].push(...unscheduled.map(player => ({
-        alliance: player[ALLIANCE],
-        player: player[PLAYER],
-        speedups: {
-            soldier: Math.round(player[SOLDIER_TRAINING]),
-            construction: Math.round(player[CONSTRUCTION]),
-            research: Math.round(player[RESEARCH])
-        },
-        truegold: Math.round(player[TRUEGOLD_PIECES]),
-        temperedTrueGold: Math.round(player[TEMPERED_TRUEGOLD]) || 0,
-        trueGoldDust: Math.round(player[TRUEGOLD_DUST]) || 0,
-        timeSlots: player.availableTimeRanges.map(r => `${r.start}-${r.end}`).join(', ') || 'No available ranges'
-    })));
+    schedulerData.waitingLists[day].push(...unscheduled.map(createWaitingPlayerRecord));
 }
 
 /**
@@ -390,7 +739,7 @@ function scheduleTrainingDay(players, minDays, schedulerData) {
     
     // --- STAGE 1: Noble Advisors ---
     
-    let unscheduledForAdvisor = players.filter(p => !schedulerData.trainingAssignments[`${p[PLAYER]}-${p[ALLIANCE]}`]);
+    let unscheduledForAdvisor = players.filter(p => !schedulerData.trainingAssignments[p.id]);
     const assignedAdvisorSlots = [];
 
     // Round 1: Greedy Assignment
@@ -406,8 +755,7 @@ function scheduleTrainingDay(players, minDays, schedulerData) {
         const appointment = {
             start: slot.start,
             end: slot.end,
-            alliance: player[ALLIANCE],
-            player: player[PLAYER],
+            playerId: player.id,
             speedups: Math.round(player[SOLDIER_TRAINING]),
             truegold: player[TRUEGOLD_PIECES],
             temperedTrueGold: player[TEMPERED_TRUEGOLD] || 0,
@@ -415,8 +763,7 @@ function scheduleTrainingDay(players, minDays, schedulerData) {
             rawSpeedup: player[SOLDIER_TRAINING]
         };
         schedulerData.assignments[day].advisors.push(appointment);
-        const playerId = `${player[PLAYER]}-${player[ALLIANCE]}`;
-        schedulerData.trainingAssignments[playerId] = true;
+        schedulerData.trainingAssignments[player.id] = true;
         takenAdvisor.add(slot.start);
     });
 
@@ -424,7 +771,7 @@ function scheduleTrainingDay(players, minDays, schedulerData) {
     // Candidates: Players qualified for advisor (training >= minDays) but NOT assigned as advisor.
     // When generateDay4Ministers is disabled, skip the spillover entirely; candidates are added to the waiting list below.
 
-    let overflowCandidates = players.filter(p => !schedulerData.trainingAssignments[`${p[PLAYER]}-${p[ALLIANCE]}`]);
+    let overflowCandidates = players.filter(p => !schedulerData.trainingAssignments[p.id]);
 
     if (schedulerData.generateDay4Ministers) {
         const ministerSlots = generateTimeSlots(); // Independent slots for overflow
@@ -442,8 +789,7 @@ function scheduleTrainingDay(players, minDays, schedulerData) {
             const app = {
                 start: slot.start,
                 end: slot.end,
-                alliance: player[ALLIANCE],
-                player: player[PLAYER],
+                playerId: player.id,
                 speedups: `${Math.round(player[CONSTRUCTION])} / ${Math.round(player[RESEARCH])}`,
                 truegold: player[TRUEGOLD_PIECES],
                 temperedTrueGold: player[TEMPERED_TRUEGOLD] || 0,
@@ -451,27 +797,14 @@ function scheduleTrainingDay(players, minDays, schedulerData) {
                 rawSpeedupSum: player[CONSTRUCTION] + player[RESEARCH]
             };
             schedulerData.assignments[day].ministers.push(app);
-            const playerId = `${player[PLAYER]}-${player[ALLIANCE]}`;
-            schedulerData.researchAssignments[playerId] = true;
+            schedulerData.researchAssignments[player.id] = true;
             takenMinister.add(slot.start);
         });
     }
 
     // Add remaining unassigned to day 4's waiting list
     // overflowCandidates contains those not assigned in Stage 2 (or all candidates when spillover is disabled).
-    schedulerData.waitingLists[day].push(...overflowCandidates.map(player => ({
-        alliance: player[ALLIANCE],
-        player: player[PLAYER],
-        speedups: {
-            soldier: Math.round(player[SOLDIER_TRAINING]),
-            construction: Math.round(player[CONSTRUCTION]),
-            research: Math.round(player[RESEARCH])
-        },
-        truegold: Math.round(player[TRUEGOLD_PIECES]),
-        temperedTrueGold: Math.round(player[TEMPERED_TRUEGOLD]) || 0,
-        trueGoldDust: Math.round(player[TRUEGOLD_DUST]) || 0,
-        timeSlots: player.availableTimeRanges.map(r => `${r.start}-${r.end}`).join(', ') || 'No available ranges'
-    })));
+    schedulerData.waitingLists[day].push(...overflowCandidates.map(createWaitingPlayerRecord));
 }
 
 
@@ -480,7 +813,7 @@ function scheduleTrainingDay(players, minDays, schedulerData) {
  * Adds unscheduled players to the spillover waiting list in all cases.
  * @param {SchedulerData} schedulerData - Main data object.
  * @param {number} spilloverDay - The day number to assign spillover players to.
- * @param {Array<WaitingPlayer>} [players=null] - Optional array of WaitingPlayer objects to schedule. Must include properties: alliance, player, speedups (object with soldier/construction/research), truegold, temperedTrueGold, trueGoldDust, timeSlots.
+ * @param {Array<WaitingPlayer>} [players=null] - Optional array of WaitingPlayer objects to schedule. Must include playerId, speedups (object with soldier/construction/research), truegold, temperedTrueGold, trueGoldDust, timeSlots.
  */
 /** @typedef {WaitingPlayer & {originalDay?: number}} SpilloverCandidate */
 function scheduleSpilloverDay(schedulerData, spilloverDay, players = null) {
@@ -500,7 +833,7 @@ function scheduleSpilloverDay(schedulerData, spilloverDay, players = null) {
         [constructDay, researchDay, 4].forEach(sourceDay => {
             if (sourceDay !== spilloverDay && schedulerData.waitingLists[sourceDay]) {
                 schedulerData.waitingLists[sourceDay].forEach(player => {
-                    const key = `${player.alliance}/${player.player}`;
+                    const key = player.playerId;
                     if (!seenPlayers.has(key)) {
                         seenPlayers.add(key);
                         spilloverCandidates.push({ ...player, originalDay: sourceDay });
@@ -520,9 +853,9 @@ function scheduleSpilloverDay(schedulerData, spilloverDay, players = null) {
     const unscheduled = [];  // Track for universal waiting list addition
 
     candidates.forEach(candidate => {
-        const playerId = `${candidate.player}-${candidate.alliance}`;
+        const playerId = candidate.playerId;
         let assigned = false;
-        const player = schedulerData.processedPlayers.find(p => p[PLAYER] === candidate.player && p[ALLIANCE] === candidate.alliance);
+        const player = getProcessedPlayerById(playerId);
         if (!player) return;
 
         for (const slot of slots) {
@@ -535,8 +868,7 @@ function scheduleSpilloverDay(schedulerData, spilloverDay, players = null) {
                     schedulerData.assignments[spilloverDay].ministers.push({
                          start: slot.start,
                          end: slot.end,
-                         alliance: candidate.alliance,
-                         player: candidate.player,
+                         playerId: playerId,
                          speedups: `${Math.round(candidate.speedups.construction)} / ${Math.round(candidate.speedups.research)} / ${Math.round(candidate.speedups.soldier)}`,
                          truegold: candidate.truegold,
                          temperedTrueGold: candidate.temperedTrueGold || 0,
@@ -559,8 +891,7 @@ function scheduleSpilloverDay(schedulerData, spilloverDay, players = null) {
     if (unscheduled.length > 0) {
         /** @type {Array<WaitingPlayer>} */
         const toAdd = unscheduled.map(candidate => ({
-            alliance: candidate.alliance,
-            player: candidate.player,
+            playerId: candidate.playerId,
             speedups: { soldier: candidate.speedups.soldier, construction: candidate.speedups.construction, research: candidate.speedups.research },
             truegold: candidate.truegold,
             temperedTrueGold: candidate.temperedTrueGold || 0,
@@ -660,9 +991,7 @@ function isSlotAvailable(player, slotStart, slotEnd) {
 
     // If no specific ranges, treat as unavailable (this should not happen if validation works correctly)
     if (ranges.length === 0) {
-        const alliance = player[ALLIANCE] || 'Unknown';
-        const playerName = player[PLAYER] || 'Unknown';
-        addError(`Player ${playerName} (${alliance}) has no available time ranges. Treating as unavailable.`);
+        addError(`Player ${getPlayerDisplayName(player.id)} has no available time ranges. Treating as unavailable.`);
         return false;
     }
 
@@ -716,7 +1045,7 @@ function buildMessageBlocksHTML(appointments) {
         return '<p>No assignments to display.</p>';
     }
 
-    const lines = appointments.map(app => `${app.start} [${app.alliance}]${app.player}`);
+    const lines = appointments.map(formatAppointmentLine);
     const blocks = [];
     let currentBlock = '';
     let currentBlockLineCount = 0;
@@ -844,14 +1173,14 @@ function populateTable(tableId, appointments) {
         if (appointment) {
             // Filled slot
             const playerCell = row.insertCell(1);
-            playerCell.textContent = `[${appointment.alliance}]${appointment.player}`;
+            playerCell.textContent = getPlayerDisplayName(appointment.playerId);
             // Add tooltip with detailed player info on hover
-            const player = schedulerData.processedPlayers.find(p => p[PLAYER] === appointment.player && p[ALLIANCE] === appointment.alliance);
+            const player = getProcessedPlayerById(appointment.playerId);
             if (player) {
                 const timeSlots = player.availableTimeRanges && player.availableTimeRanges.length > 0
                     ? player.availableTimeRanges.map(r => `${r.start}-${r.end}`).join(', ')
                     : 'No available ranges';
-                playerCell.title = `[${appointment.alliance}]${appointment.player} - ${formatPlayerSpeedups(player)} - Time Slots: ${timeSlots}`;
+                playerCell.title = `${getPlayerDisplayName(appointment.playerId)} - ${formatPlayerSpeedups(player)} - Time Slots: ${timeSlots}`;
             } else {
                 playerCell.title = 'Player details unavailable';
             }
@@ -868,7 +1197,7 @@ function populateTable(tableId, appointments) {
             const reassignBtn = document.createElement('button');
             reassignBtn.className = 'btn btn-sm btn-outline-primary me-1';
             reassignBtn.textContent = '🔃';
-            reassignBtn.onclick = () => openAssignmentModal(appointment.alliance, appointment.player, {
+            reassignBtn.onclick = () => openAssignmentModal(appointment.playerId, {
                 day: day,
                 role: role,
                 existingSlotStart: appointment.start,
@@ -880,7 +1209,7 @@ function populateTable(tableId, appointments) {
             removeBtn.className = 'btn btn-sm btn-outline-danger';
             removeBtn.innerHTML = '&#10060;';
             removeBtn.title = 'Remove Assignment';
-            removeBtn.onclick = () => removeAssignment(day, role, appointment.start, appointment.alliance, appointment.player);
+            removeBtn.onclick = () => removeAssignment(day, role, appointment.start, appointment.playerId);
             actionsCell.appendChild(removeBtn);
         } else {
             // Empty slot
@@ -940,13 +1269,13 @@ function populateWaitingList(waiting) {
         waiting.forEach(player => {
             const li = document.createElement('li');
             li.className = 'mb-2';
-            li.textContent = `[${player.alliance}]${player.player} - ${formatPlayerSpeedups(player)} - Time Slots: ${player.timeSlots} `;
+            li.textContent = `${getPlayerDisplayName(player.playerId)} - ${formatPlayerSpeedups(player)} - Time Slots: ${player.timeSlots} `;
             
             // Assign Button
             const assignBtn = document.createElement('button');
             assignBtn.className = 'btn btn-sm btn-success ms-2';
             assignBtn.textContent = 'Assign';
-            assignBtn.onclick = () => openAssignmentModal(player.alliance, player.player);
+            assignBtn.onclick = () => openAssignmentModal(player.playerId);
             li.appendChild(assignBtn);
             
             ol.appendChild(li);
@@ -972,13 +1301,13 @@ function populateDailyWaitingList(day, waiting) {
         waiting.forEach(player => {
             const li = document.createElement('li');
             li.className = 'mb-2';
-            li.textContent = `[${player.alliance}]${player.player} - ${formatPlayerSpeedups(player)} - Time Slots: ${player.timeSlots} `;
+            li.textContent = `${getPlayerDisplayName(player.playerId)} - ${formatPlayerSpeedups(player)} - Time Slots: ${player.timeSlots} `;
             
             // Assign Button
             const assignBtn = document.createElement('button');
             assignBtn.className = 'btn btn-sm btn-success ms-2';
             assignBtn.textContent = 'Assign';
-            assignBtn.onclick = () => openAssignmentModal(player.alliance, player.player);
+            assignBtn.onclick = () => openAssignmentModal(player.playerId);
             li.appendChild(assignBtn);
             
             ol.appendChild(li);
@@ -987,26 +1316,26 @@ function populateDailyWaitingList(day, waiting) {
 }
 
 /**
- * Populates the filtered users list.
- * @param {Array<PlayerObject>} filteredOut - Array of filtered-out player objects.
+ * Populates the filtered users list from player IDs.
+ * @param {Array<string>} filteredOutPlayerIds - Array of filtered-out player IDs.
  */
-function updateFilteredList(filteredOut) {
+function updateFilteredList(filteredOutPlayerIds) {
     const section = document.getElementById('filteredUsersSection');
     const ol = document.getElementById('filteredUsersList');
-    if (filteredOut.length > 0) {
+    if (filteredOutPlayerIds.length > 0) {
         ol.innerHTML = '';
-        filteredOut.forEach(player => {
+        filteredOutPlayerIds.forEach(playerId => {
+            const player = getProcessedPlayerById(playerId);
+            if (!player) return;
             const li = document.createElement('li');
             li.className = 'mb-2';
-            // @ts-ignore
-            li.textContent = `${player[ALLIANCE]}/${player[PLAYER]} - ${formatPlayerSpeedups(player)} `;
+            li.textContent = `${getPlayerDisplayName(playerId)} - ${formatPlayerSpeedups(player)} `;
             
             // Assign Button
             const assignBtn = document.createElement('button');
             assignBtn.className = 'btn btn-sm btn-success ms-2';
             assignBtn.textContent = 'Assign';
-            // @ts-ignore
-            assignBtn.onclick = () => openAssignmentModal(player[ALLIANCE], player[PLAYER]);
+            assignBtn.onclick = () => openAssignmentModal(playerId);
             li.appendChild(assignBtn);
             
             ol.appendChild(li);
@@ -1018,11 +1347,74 @@ function updateFilteredList(filteredOut) {
 }
 
 /**
+ * Creates a pencil rename button.
+ * @param {Function} clickHandler - Click handler for the button.
+ * @param {string} title - Tooltip title.
+ * @param {string} ariaLabel - Accessible label.
+ * @returns {HTMLButtonElement} Configured rename button.
+ */
+function createRenameButton(clickHandler, title, ariaLabel) {
+    const renameBtn = document.createElement('button');
+    renameBtn.className = 'btn btn-sm btn-icon ms-1';
+    renameBtn.textContent = '✏️';
+    renameBtn.title = title;
+    renameBtn.setAttribute('aria-label', ariaLabel);
+    renameBtn.onclick = clickHandler;
+    return renameBtn;
+}
+
+/**
+ * Populates the alliance section with alliance names and rename controls.
+ * @returns {void}
+ */
+function renderAllianceSection() {
+    const section = document.getElementById('allianceSection');
+    if (!section) return;
+    section.innerHTML = '';
+    const headingRow = document.createElement('div');
+    headingRow.className = 'row mb-2';
+    const headingColumn = document.createElement('div');
+    headingColumn.className = 'col';
+    const heading = document.createElement('h2');
+    heading.textContent = 'Alliances';
+    headingColumn.appendChild(heading);
+    headingRow.appendChild(headingColumn);
+    section.appendChild(headingRow);
+
+    const alliances = getAllianceList();
+    if (alliances.length === 0) {
+        const emptyMessage = document.createElement('p');
+        emptyMessage.className = 'text-muted';
+        emptyMessage.textContent = 'No alliances.';
+        section.appendChild(emptyMessage);
+        section.style.display = 'block';
+        return;
+    }
+
+    const list = document.createElement('ul');
+    list.className = 'list-group';
+    alliances.forEach(alliance => {
+        const item = document.createElement('li');
+        item.className = 'list-group-item d-flex align-items-center';
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = getFormattedAllianceLabel(alliance.id);
+        item.appendChild(nameSpan);
+        item.appendChild(createRenameButton(
+            () => openRenameDialog('alliance', alliance.id),
+            'Rename alliance',
+            `Rename alliance ${getFormattedAllianceLabel(alliance.id)}`
+        ));
+        list.appendChild(item);
+    });
+    section.appendChild(list);
+    section.style.display = 'block';
+}
+
+/**
  * Populates the debug table with player time slots if DEBUG is true.
  * Targets the existing #playerInfoSection div in HTML.
- * @param {Array<PlayerObject>} players - Array of player objects.
  */
-function populateDebugTable(players) {
+function populateDebugTable() {
     if (!DEBUG) return;
 
     const section = document.getElementById('playerInfoSection');
@@ -1083,14 +1475,21 @@ function populateDebugTable(players) {
     }
 
     const tbody = section.querySelector('#debugTable tbody');
-    const sortedPlayers = players.slice().sort((a, b) => {
-        const aStr = `${a[ALLIANCE]}/${a[PLAYER]}`;
-        const bStr = `${b[ALLIANCE]}/${b[PLAYER]}`;
+    const sortedPlayers = getAllPlayers().slice().sort((a, b) => {
+        const aStr = `${getAllianceName(a.allianceId)}/${a[PLAYER]}`;
+        const bStr = `${getAllianceName(b.allianceId)}/${b[PLAYER]}`;
         return aStr.localeCompare(bStr, undefined, { sensitivity: 'base' });
     });
     sortedPlayers.forEach(player => {
         const row = tbody.insertRow();
-        row.insertCell(0).textContent = `${player[ALLIANCE]}/${player[PLAYER]}`;
+        row.dataset.playerName = (player[PLAYER] || '').toLowerCase();
+        const nameCell = row.insertCell(0);
+        nameCell.textContent = `${getAllianceName(player.allianceId)}/${player[PLAYER]}`;
+        nameCell.appendChild(createRenameButton(
+            () => openRenameDialog('player', player.id),
+            'Rename player',
+            `Rename player ${player[PLAYER]}`
+        ));
         row.insertCell(1).textContent = Math.round(player[GENERAL_SPEEDUPS]);
         row.insertCell(2).textContent = player[GENERAL_USED_FOR];
         row.insertCell(3).textContent = Math.round(player[SOLDIER_TRAINING]);
@@ -1107,13 +1506,13 @@ function populateDebugTable(players) {
         const scheduleBtn = document.createElement('button');
         scheduleBtn.className = 'btn btn-sm btn-outline-primary';
         scheduleBtn.textContent = 'Schedule';
-        scheduleBtn.onclick = () => openAssignmentModal(player[ALLIANCE], player[PLAYER]);
+        scheduleBtn.onclick = () => openAssignmentModal(player.id);
         scheduleCell.appendChild(scheduleBtn);
 
         const editBtn = document.createElement('button');
         editBtn.className = 'btn btn-sm btn-outline-secondary ms-1';
         editBtn.textContent = 'Edit';
-        editBtn.onclick = () => openEditPlayerModal(player[ALLIANCE], player[PLAYER]);
+        editBtn.onclick = () => openEditPlayerModal(player.id);
         scheduleCell.appendChild(editBtn);
     });
 
@@ -1124,8 +1523,7 @@ function populateDebugTable(players) {
         const filterValue = filterInput.value.toLowerCase().trim();
         const rows = tbody.querySelectorAll('tr');
         rows.forEach(row => {
-            const cell = row.cells[0];
-            const playerName = cell.textContent.split('/')[1].toLowerCase();
+            const playerName = row.dataset.playerName || '';
             if (filterValue === '' || playerName.includes(filterValue)) {
                 row.style.display = '';
             } else {
@@ -1153,12 +1551,11 @@ function populateDebugTable(players) {
 }
 
 /**
- * Calculates the schedule and updates the global schedulerData object.
- * @param {Array<PlayerObject>} players - Array of player objects from CSV.
- * @param {Array<string>} [errors=[]] - Array of error strings from parsing.
- * @param {boolean} [isRecalculate=false] - If true, preserves rawPlayers and creationTimeMS (for recalculate).
+ * Applies schedule settings from the form and returns parsing inputs.
+ * @param {boolean} isRecalculate - Whether this is a recalculation run.
+ * @returns {{minDays: number, constructDay: number, researchDay: number}} Applied settings.
  */
-function calculateScheduleData(players, errors = [], isRecalculate = false) {
+function applyScheduleSettings(isRecalculate) {
     const minDays = parseInt(document.getElementById('minDaysInput').value) || 10;
     const constructDay = parseInt(document.getElementById('constructionKingDay').value) || 1;
     const researchDay = parseInt(document.getElementById('researchKingDay').value) || 2;
@@ -1172,37 +1569,56 @@ function calculateScheduleData(players, errors = [], isRecalculate = false) {
     schedulerData.researchKingDay = researchDay;
     schedulerData.generateDay4Ministers = document.getElementById('generateDay4Ministers').checked;
     schedulerData.generateDay5Assignment = document.getElementById('generateDay5Assignment').checked;
-    if (!isRecalculate) {
-        schedulerData.rawPlayers = JSON.parse(JSON.stringify(players));
-    }
-    schedulerData.processedPlayers = players; // In-place modification will happen on this array
-    // @ts-ignore
-    schedulerData.errors = errors; // Store for immediate display
+    return { minDays, constructDay, researchDay };
+}
 
-    // Allocate general speedups
-    schedulerData.processedPlayers.forEach(allocateGeneralSpeedups);
-
-    // Filter players based on minimum days
-    const filtered = schedulerData.processedPlayers.filter(player => (player[CONSTRUCTION] + player[RESEARCH] >= minDays) || (player[SOLDIER_TRAINING] >= minDays));
-    schedulerData.filteredOut = schedulerData.processedPlayers.filter(player => !filtered.includes(player));
-
-    // Initialize assignments and tracking
-    schedulerData.assignments = { 1: {ministers: [], advisors: []}, 2: {ministers: [], advisors: []}, 3: {ministers: [], advisors: []}, 4: {ministers: [], advisors: []}, 5: {ministers: [], advisors: []} };
+/**
+ * Initializes assignments, tracking maps, and waiting lists for a calculation run.
+ * @param {Array<PlayerObject>} filteredPlayers - Processed players passing the filter.
+ * @param {number} minDays - Minimum speedup days threshold.
+ * @returns {void}
+ */
+function initializeScheduleStructures(filteredPlayers, minDays) {
+    schedulerData.assignments = {
+        1: { ministers: [], advisors: [] },
+        2: { ministers: [], advisors: [] },
+        3: { ministers: [], advisors: [] },
+        4: { ministers: [], advisors: [] },
+        5: { ministers: [], advisors: [] }
+    };
     schedulerData.constructionAssignments = {};
     schedulerData.researchAssignments = {};
     schedulerData.trainingAssignments = {};
-    filtered.forEach(player => {
-        const playerId = `${player[PLAYER]}-${player[ALLIANCE]}`;
+    filteredPlayers.forEach(player => {
         if (player[CONSTRUCTION] + player[RESEARCH] >= minDays) {
-            schedulerData.constructionAssignments[playerId] = false;
-            schedulerData.researchAssignments[playerId] = false;
+            schedulerData.constructionAssignments[player.id] = false;
+            schedulerData.researchAssignments[player.id] = false;
         }
         if (player[SOLDIER_TRAINING] >= minDays) {
-            schedulerData.trainingAssignments[playerId] = false;
+            schedulerData.trainingAssignments[player.id] = false;
         }
     });
-    // Initialize waiting lists
     schedulerData.waitingLists = { 1: [], 2: [], 4: [], 5: [] };
+}
+
+/**
+ * Calculates the schedule from canonical player tables and updates schedulerData.
+ * @param {Array<string>} [errors=[]] - Array of error strings from parsing.
+ * @param {boolean} [isRecalculate=false] - If true, preserves creationTimeMS (for recalculate).
+ */
+function calculateScheduleData(errors = [], isRecalculate = false) {
+    const settings = applyScheduleSettings(isRecalculate);
+    const { minDays, constructDay, researchDay } = settings;
+    refreshProcessedPlayers();
+    schedulerData.errors = errors;
+
+    // Filter players based on minimum days
+    const filtered = schedulerData.processedPlayers.filter(player => (player[CONSTRUCTION] + player[RESEARCH] >= minDays) || (player[SOLDIER_TRAINING] >= minDays));
+    const filteredIds = new Set(filtered.map(player => player.id));
+    schedulerData.filteredOutPlayerIds = schedulerData.processedPlayers
+        .filter(player => !filteredIds.has(player.id))
+        .map(player => player.id);
+    initializeScheduleStructures(filtered, minDays);
 
     // Calculate spillover day (the day in [1,2,5] that is not constructDay or researchDay)
     const spilloverDay = [1, 2, 5].find(d => d !== constructDay && d !== researchDay);
@@ -1246,63 +1662,35 @@ function validateAndAssignUnassignedPlayers(schedulerData, minDays, spilloverDay
     const allAppointments = Object.values(schedulerData.assignments).flatMap(day => day.ministers.concat(day.advisors));
 
     schedulerData.processedPlayers.forEach(player => {
-        const alliance = player[ALLIANCE];
-        const playerName = player[PLAYER];
-        const playerId = `${playerName}-${alliance}`;
-
-        const isAssigned = allAppointments.some(app => app.alliance === alliance && app.player === playerName);
+        const isAssigned = allAppointments.some(app => app.playerId === player.id);
         if (isAssigned) return;
 
         // Check if player is on any waiting list
-        let isOnAnyWaitingList = false;
-        Object.values(schedulerData.waitingLists).forEach(list => {
-            if (list.some(w => w.alliance === alliance && w.player === playerName)) {
-                isOnAnyWaitingList = true;
-            }
-        });
+        const isOnAnyWaitingList = Object.values(schedulerData.waitingLists)
+            .some(list => list.some(waitingPlayer => waitingPlayer.playerId === player.id));
         if (isOnAnyWaitingList) return;
 
-        const isFilteredOut = schedulerData.filteredOut.some(f => f[ALLIANCE] === alliance && f[PLAYER] === playerName);
-        if (isFilteredOut) return;
+        if (schedulerData.filteredOutPlayerIds.includes(player.id)) return;
 
         const totalSpeedups = getAllSpeedupsSum(player);
-        addError(`Unassigned player [${alliance}]${playerName} (total speedups: ${totalSpeedups}) not found in assignments, waiting lists, or filtered out. This indicates a data integrity issue.`);
+        addError(`Unassigned player ${getPlayerDisplayName(player.id)} (total speedups: ${totalSpeedups}) not found in assignments, waiting lists, or filtered out. This indicates a data integrity issue.`);
 
         if (totalSpeedups >= minDays) {
-            const waitingPlayer = {
-                alliance: alliance,
-                player: playerName,
-                speedups: {
-                    soldier: Math.round(player[SOLDIER_TRAINING]),
-                    construction: Math.round(player[CONSTRUCTION]),
-                    research: Math.round(player[RESEARCH])
-                },
-                truegold: Math.round(player[TRUEGOLD_PIECES]),
-                temperedTrueGold: Math.round(player[TEMPERED_TRUEGOLD]) || 0,
-                trueGoldDust: Math.round(player[TRUEGOLD_DUST]) || 0,
-                timeSlots: player.availableTimeRanges.length > 0
-                    ? player.availableTimeRanges.map(r => `${r.start}-${r.end}`).join(', ')
-                    : 'No available ranges'
-            };
-
-            let addedToOtherDay = false;
+            const waitingPlayer = createWaitingPlayerRecord(player);
             // Add to waiting lists for which the player qualifies
             if (player[CONSTRUCTION] >= minDays) {
                 schedulerData.waitingLists[schedulerData.constructionKingDay].push({ ...waitingPlayer });
-                addedToOtherDay = true;
             }
             if (player[RESEARCH] >= minDays) {
                 schedulerData.waitingLists[schedulerData.researchKingDay].push({ ...waitingPlayer });
-                addedToOtherDay = true;
             }
             if (player[SOLDIER_TRAINING] >= minDays) {
                 schedulerData.waitingLists[4].push({ ...waitingPlayer });
-                addedToOtherDay = true;
             }
             // Collector for spillover scheduling
             unassignedForSpillover.push({ ...waitingPlayer });
         } else {
-            schedulerData.filteredOut.push(player);
+            schedulerData.filteredOutPlayerIds.push(player.id);
         }
     });
 
@@ -1407,11 +1795,13 @@ function updateNobleSpeedupsHeaders(schedulerData) {
 }
 
 function renderUI(data, scrollToTop = false, errors = []) {
+    refreshProcessedPlayers();
     updateMinisterSpeedupsHeaders(data);
     updateNobleSpeedupsHeaders(data);
-    populateDebugTable(data.rawPlayers);
+    renderAllianceSection();
+    populateDebugTable();
     updateScheduleTables(data.assignments);
-    updateFilteredList(data.filteredOut);
+    updateFilteredList(data.filteredOutPlayerIds);
     document.querySelectorAll('.day-section').forEach(el => el.style.display = 'block');
 
     // Hide Day 5 section if spillover generation is disabled and Day 5 is the spillover day
@@ -1450,15 +1840,41 @@ function renderUI(data, scrollToTop = false, errors = []) {
 }
 
 /**
+ * Builds canonical alliance and player tables from parsed CSV player objects.
+ * @param {Array<ParsedPlayer>} parsedPlayers - Parsed players with alliance name strings.
+ * @returns {void}
+ */
+function initializeTablesFromParsedPlayers(parsedPlayers) {
+    schedulerData.alliances = {};
+    schedulerData.players = {};
+    schedulerData.nextAllianceId = 1;
+    schedulerData.nextPlayerId = 1;
+    /** @type {Map<string, string>} */
+    const allianceIdByName = new Map();
+    parsedPlayers.forEach(parsedPlayer => {
+        const allianceName = (parsedPlayer[ALLIANCE] || '').trim();
+        let allianceId = allianceIdByName.get(allianceName);
+        if (!allianceId) {
+            allianceId = createAllianceRecord(allianceName);
+            allianceIdByName.set(allianceName, allianceId);
+        }
+        const playerRecord = createPlayerRecord(parsedPlayer, allianceId);
+        insertPlayerRecord(playerRecord);
+    });
+    refreshProcessedPlayers();
+}
+
+/**
  * Processes players, allocates speedups, filters, creates lists, and schedules appointments.
- * @param {Array<PlayerObject>} players - Array of player objects from CSV.
+ * @param {Array<ParsedPlayer>} players - Parsed player objects from CSV.
  * @param {Array<string>} [errors=[]] - Parsing errors.
  */
 async function processAndSchedule(players, errors = []) {
     clearErrors();
-    calculateScheduleData(players, errors, false);
+    initializeTablesFromParsedPlayers(players);
+    calculateScheduleData(errors, false);
     try {
-        await saveSchedulerData(schedulerData);
+        await saveCurrentSchedulerData();
     } catch (e) {
         console.error("Failed to save scheduler data to storage", e);
         addError("Failed to save scheduler data. Please check browser storage permissions.");
@@ -1467,22 +1883,21 @@ async function processAndSchedule(players, errors = []) {
 }
 
 /**
- * Recalculates schedule using existing rawPlayers and current settings.
+ * Recalculates schedule using existing canonical player tables and current settings.
  * Preserves creation timestamp, updates modification timestamp.
  */
 async function recalculateSchedule() {
-    if (!schedulerData.rawPlayers || schedulerData.rawPlayers.length === 0) {
+    if (getAllPlayers().length === 0) {
         alert('No raw player data available. Please import a CSV first.');
         return;
     }
 
     document.getElementById('loadingIndicator').style.display = 'block';
 
-    const playersToSchedule = JSON.parse(JSON.stringify(schedulerData.rawPlayers));
-    calculateScheduleData(playersToSchedule, [], true);
+    calculateScheduleData([], true);
 
     try {
-        await saveSchedulerData(schedulerData);
+        await saveCurrentSchedulerData();
     } catch (e) {
         console.error("Failed to save scheduler data", e);
         addError("Failed to save scheduler data. Please check browser storage permissions.");
@@ -1495,86 +1910,602 @@ async function recalculateSchedule() {
 
 
 /**
- * Loads the scheduler system with the provided data.
- * Populates the internal state and updates the UI.
- * @param {SchedulerData} data - The scheduler data to load.
+ * @typedef {Object} LegacyPairEntry
+ * @property {string} allianceName - Legacy alliance name.
+ * @property {string} playerName - Legacy player name.
+ * @property {PlayerObject|null} rawRecord - Record sourced from rawPlayers.
+ * @property {PlayerObject|null} fallbackRecord - Record sourced from processed/filtered lists.
+ * @property {string} sourceType - raw, processed, filtered, or orphan.
  */
-function loadSchedulerSystem(data) {
-    // Update global state
-    Object.assign(schedulerData, data);
 
-    // Migration for new assignment maps if missing
-    if (!schedulerData.constructionAssignments) schedulerData.constructionAssignments = {};
-    if (!schedulerData.researchAssignments) schedulerData.researchAssignments = {};
-    if (!schedulerData.trainingAssignments) schedulerData.trainingAssignments = {};
+/**
+ * Builds a collision-safe key for a legacy (alliance, player) name pair.
+ * @param {string} allianceName - Alliance name.
+ * @param {string} playerName - Player name.
+ * @returns {string} Tuple key.
+ */
+function makeLegacyPairKey(allianceName, playerName) {
+    return JSON.stringify([String(allianceName ?? '').trim(), String(playerName ?? '').trim()]);
+}
 
-    // Map old playerAssignments if present and new maps are empty
-    // @ts-ignore
-    if (data.playerAssignments && Object.keys(schedulerData.constructionAssignments).length === 0) {
-        // @ts-ignore
-        for (const [id, flags] of Object.entries(data.playerAssignments)) {
-             // @ts-ignore
-             if (flags.ministerAssigned) {
-                 schedulerData.constructionAssignments[id] = true;
-                 schedulerData.researchAssignments[id] = true;
-             }
-             // @ts-ignore
-             if (flags.advisorAssigned) {
-                 schedulerData.trainingAssignments[id] = true;
-             }
-        }
+/**
+ * Registers a legacy player record in the migration pair map.
+ * @param {Map<string, LegacyPairEntry>} pairMap - Pair map to update.
+ * @param {PlayerObject} record - Legacy player record.
+ * @param {string} sourceType - Source list type.
+ * @returns {void}
+ */
+function registerLegacyPlayerRecord(pairMap, record, sourceType) {
+    const allianceName = String((record && record[ALLIANCE]) ?? '').trim();
+    const playerName = String((record && record[PLAYER]) ?? '').trim();
+    const key = makeLegacyPairKey(allianceName, playerName);
+    const existing = pairMap.get(key);
+    if (!existing) {
+        pairMap.set(key, {
+            allianceName,
+            playerName,
+            rawRecord: sourceType === 'raw' ? record : null,
+            fallbackRecord: sourceType === 'raw' ? null : record,
+            sourceType
+        });
+        return;
     }
-
-    // Set defaults for new fields
-    schedulerData.constructionKingDay = schedulerData.constructionKingDay ?? 1;
-    schedulerData.researchKingDay = schedulerData.researchKingDay ?? 2;
-    schedulerData.currentDay = schedulerData.currentDay ?? 0;
-    schedulerData.assignments[3] = schedulerData.assignments[3] ?? { ministers: [], advisors: [] };
-    schedulerData.generateDay4Ministers = schedulerData.generateDay4Ministers ?? true;
-    schedulerData.generateDay5Assignment = schedulerData.generateDay5Assignment ?? true;
-
-    // Migrate legacy minHours field to minDays
-    if (schedulerData.minHours !== undefined) {
-        schedulerData.minDays = schedulerData.minHours;
-        delete schedulerData.minHours;
+    if (sourceType === 'raw' && existing.sourceType !== 'raw') {
+        existing.rawRecord = record;
+        existing.fallbackRecord = null;
+        existing.sourceType = 'raw';
+    } else if (!existing.fallbackRecord && sourceType !== 'raw') {
+        existing.fallbackRecord = record;
     }
-    schedulerData.minDays = schedulerData.minDays ?? 10;
+}
 
-    // Normalize new resource fields on players for legacy data
-    /** @type {Array<Array<PlayerObject>>} */
-    const playerLists = [schedulerData.rawPlayers, schedulerData.processedPlayers, schedulerData.filteredOut];
-    playerLists.forEach(playerList => {
-        (playerList || []).forEach(player => {
-            player[TEMPERED_TRUEGOLD] = player[TEMPERED_TRUEGOLD] || 0;
-            player[TRUEGOLD_DUST] = player[TRUEGOLD_DUST] || 0;
+/**
+ * Registers a player name reference found in schedule or waiting data.
+ * @param {Map<string, LegacyPairEntry>} pairMap - Pair map to update.
+ * @param {string} allianceName - Legacy alliance name.
+ * @param {string} playerName - Legacy player name.
+ * @returns {void}
+ */
+function registerLegacyPlayerReference(pairMap, allianceName, playerName) {
+    const normalizedAlliance = String(allianceName ?? '').trim();
+    const normalizedPlayer = String(playerName ?? '').trim();
+    const key = makeLegacyPairKey(normalizedAlliance, normalizedPlayer);
+    if (!pairMap.has(key)) {
+        pairMap.set(key, {
+            allianceName: normalizedAlliance,
+            playerName: normalizedPlayer,
+            rawRecord: null,
+            fallbackRecord: null,
+            sourceType: 'orphan'
+        });
+    }
+}
+
+/**
+ * Collects every legacy player pair from player lists, appointments, and waiting lists.
+ * @param {Object} legacyData - Legacy scheduler data.
+ * @returns {Map<string, LegacyPairEntry>} Pair map keyed by tuple key.
+ */
+function collectLegacyPlayerPairs(legacyData) {
+    /** @type {Map<string, LegacyPairEntry>} */
+    const pairMap = new Map();
+    (legacyData.rawPlayers || []).forEach(record => registerLegacyPlayerRecord(pairMap, record, 'raw'));
+    (legacyData.processedPlayers || []).forEach(record => registerLegacyPlayerRecord(pairMap, record, 'processed'));
+    (legacyData.filteredOut || []).forEach(record => registerLegacyPlayerRecord(pairMap, record, 'filtered'));
+    Object.values(legacyData.assignments || {}).forEach(dayAssignments => {
+        if (!dayAssignments) return;
+        (dayAssignments.ministers || []).concat(dayAssignments.advisors || []).forEach(appointment => {
+            registerLegacyPlayerReference(pairMap, appointment.alliance, appointment.player);
         });
     });
+    Object.values(legacyData.waitingLists || {}).forEach(waitingList => {
+        (waitingList || []).forEach(waitingPlayer => {
+            registerLegacyPlayerReference(pairMap, waitingPlayer.alliance, waitingPlayer.player);
+        });
+    });
+    return pairMap;
+}
 
-    // Update UI inputs
+/**
+ * Checks whether two legacy records have identical allocated category fields.
+ * @param {PlayerObject} rawRecord - Legacy raw record.
+ * @param {PlayerObject} processedRecord - Legacy processed record.
+ * @returns {boolean} True if category speedup fields match.
+ */
+function areLegacyCategoryFieldsEqual(rawRecord, processedRecord) {
+    return [SOLDIER_TRAINING, CONSTRUCTION, RESEARCH].every(field => (
+        Math.abs((rawRecord[field] || 0) - (processedRecord[field] || 0)) < 0.000001
+    ));
+}
+
+/**
+ * Subtracts an already-applied general-speedup split from a legacy raw record.
+ * @param {PlayerObject} rawRecord - Legacy raw record that appears post-allocation.
+ * @returns {Object} Corrected raw fields object.
+ */
+function removeLegacyGeneralSpeedupAllocation(rawRecord) {
+    const correctedFields = { ...rawRecord };
+    let usedFor = String(correctedFields[GENERAL_USED_FOR] || '').split(',').map(value => value.trim().toLowerCase());
+    usedFor = usedFor.map(value => value === 'training' ? 'soldier training' : value).filter(value => value !== '');
+    const speedups = correctedFields[GENERAL_SPEEDUPS] || 0;
+    const split = usedFor.length === 0 ? speedups / 3 : speedups / usedFor.length;
+    if (usedFor.length === 0) {
+        correctedFields[SOLDIER_TRAINING] = (correctedFields[SOLDIER_TRAINING] || 0) - split;
+        correctedFields[CONSTRUCTION] = (correctedFields[CONSTRUCTION] || 0) - split;
+        correctedFields[RESEARCH] = (correctedFields[RESEARCH] || 0) - split;
+        return correctedFields;
+    }
+    usedFor.forEach(category => {
+        if (category === CATEGORY_SOLDIER_TRAINING) correctedFields[SOLDIER_TRAINING] = (correctedFields[SOLDIER_TRAINING] || 0) - split;
+        else if (category === CATEGORY_CONSTRUCTION) correctedFields[CONSTRUCTION] = (correctedFields[CONSTRUCTION] || 0) - split;
+        else if (category === CATEGORY_RESEARCH) correctedFields[RESEARCH] = (correctedFields[RESEARCH] || 0) - split;
+    });
+    return correctedFields;
+}
+
+/**
+ * Builds canonical raw fields for a migrated player entry.
+ * @param {LegacyPairEntry} entry - Legacy pair entry.
+ * @param {Array<string>} warnings - Migration warnings to append to.
+ * @returns {Object} Raw fields for player record construction.
+ */
+function buildLegacyPlayerFields(entry, warnings) {
+    if (entry.rawRecord) {
+        const generalSpeedups = entry.rawRecord[GENERAL_SPEEDUPS] || 0;
+        if (entry.fallbackRecord && generalSpeedups > 0 &&
+            areLegacyCategoryFieldsEqual(entry.rawRecord, entry.fallbackRecord)) {
+            warnings.push(`Normalized legacy player ${entry.playerName} whose raw record already included general speedups.`);
+            return removeLegacyGeneralSpeedupAllocation(entry.rawRecord);
+        }
+        return entry.rawRecord;
+    }
+    if (entry.fallbackRecord) {
+        warnings.push(`Migrated player ${entry.playerName} without raw data; general speedups reset to avoid double allocation.`);
+        return { ...entry.fallbackRecord, [GENERAL_SPEEDUPS]: 0 };
+    }
+    warnings.push(`Created placeholder player record for unresolved reference ${entry.playerName}.`);
+    return {
+        [PLAYER]: entry.playerName,
+        [GENERAL_SPEEDUPS]: 0,
+        [GENERAL_USED_FOR]: '',
+        availableTimeRanges: []
+    };
+}
+
+/**
+ * Builds a map from legacy composite player keys to new player IDs.
+ * @param {Map<string, LegacyPairEntry>} pairMap - Legacy pair entries.
+ * @param {Map<string, string>} pairKeyToPlayerId - New tuple-to-ID map.
+ * @param {Array<string>} warnings - Migration warnings to append to.
+ * @returns {Map<string, string>} Legacy composite key map.
+ */
+function buildLegacyKeyToPlayerIdMap(pairMap, pairKeyToPlayerId, warnings) {
+    /** @type {Map<string, string>} */
+    const legacyKeyToPlayerId = new Map();
+    pairMap.forEach((entry, pairKey) => {
+        const playerId = pairKeyToPlayerId.get(pairKey);
+        [`${entry.playerName}-${entry.allianceName}`, `${entry.allianceName}/${entry.playerName}`].forEach(key => {
+            const existingId = legacyKeyToPlayerId.get(key);
+            if (existingId && existingId !== playerId) {
+                warnings.push(`Ambiguous legacy player key "${key}"; using the first matching player.`);
+                return;
+            }
+            legacyKeyToPlayerId.set(key, playerId);
+        });
+    });
+    return legacyKeyToPlayerId;
+}
+
+/**
+ * Remaps one legacy appointment to a player ID reference.
+ * @param {Object} appointment - Legacy appointment.
+ * @param {Map<string, string>} pairKeyToPlayerId - Tuple-to-ID map.
+ * @returns {Object|null} Remapped appointment or null when unresolved.
+ */
+function remapLegacyAppointment(appointment, pairKeyToPlayerId) {
+    const playerId = pairKeyToPlayerId.get(makeLegacyPairKey(appointment.alliance, appointment.player));
+    if (!playerId) return null;
+    const remapped = { ...appointment, playerId };
+    delete remapped.alliance;
+    delete remapped.player;
+    return remapped;
+}
+
+/**
+ * Remaps all legacy day assignments to player IDs.
+ * @param {Object} legacyAssignments - Legacy assignments map.
+ * @param {Map<string, string>} pairKeyToPlayerId - Tuple-to-ID map.
+ * @returns {Object} Remapped assignments map.
+ */
+function remapLegacyAssignments(legacyAssignments, pairKeyToPlayerId) {
+    /** @type {Object<string, {ministers: Array<Appointment>, advisors: Array<Appointment>}>} */
+    const remapped = {};
+    Object.entries(legacyAssignments || {}).forEach(([day, dayAssignments]) => {
+        const ministers = (dayAssignments.ministers || []).map(appointment => remapLegacyAppointment(appointment, pairKeyToPlayerId)).filter(Boolean);
+        const advisors = (dayAssignments.advisors || []).map(appointment => remapLegacyAppointment(appointment, pairKeyToPlayerId)).filter(Boolean);
+        remapped[day] = { ministers, advisors };
+    });
+    return remapped;
+}
+
+/**
+ * Remaps one legacy waiting player to a player ID reference.
+ * @param {WaitingPlayer} waitingPlayer - Legacy waiting player.
+ * @param {Map<string, string>} pairKeyToPlayerId - Tuple-to-ID map.
+ * @returns {WaitingPlayer|null} Remapped waiting player or null when unresolved.
+ */
+function remapLegacyWaitingPlayer(waitingPlayer, pairKeyToPlayerId) {
+    const playerId = pairKeyToPlayerId.get(makeLegacyPairKey(waitingPlayer.alliance, waitingPlayer.player));
+    if (!playerId) return null;
+    const remapped = { ...waitingPlayer, playerId };
+    delete remapped.alliance;
+    delete remapped.player;
+    return remapped;
+}
+
+/**
+ * Remaps legacy waiting lists to player IDs.
+ * @param {Object} legacyWaitingLists - Legacy waiting lists map.
+ * @param {Map<string, string>} pairKeyToPlayerId - Tuple-to-ID map.
+ * @returns {Object<number, Array<WaitingPlayer>>} Remapped waiting lists.
+ */
+function remapLegacyWaitingLists(legacyWaitingLists, pairKeyToPlayerId) {
+    /** @type {Object<number, Array<WaitingPlayer>>} */
+    const remapped = {};
+    Object.entries(legacyWaitingLists || {}).forEach(([day, waitingList]) => {
+        remapped[day] = (waitingList || [])
+            .map(waitingPlayer => remapLegacyWaitingPlayer(waitingPlayer, pairKeyToPlayerId))
+            .filter(Boolean);
+    });
+    return remapped;
+}
+
+/**
+ * Remaps legacy filtered-out player objects to deduplicated player IDs.
+ * @param {Array<PlayerObject>} legacyFilteredOut - Legacy filtered-out player objects.
+ * @param {Map<string, string>} pairKeyToPlayerId - Tuple-to-ID map.
+ * @returns {Array<string>} Deduplicated player IDs.
+ */
+function remapLegacyFilteredOut(legacyFilteredOut, pairKeyToPlayerId) {
+    /** @type {Set<string>} */
+    const playerIds = new Set();
+    (legacyFilteredOut || []).forEach(player => {
+        const playerId = pairKeyToPlayerId.get(makeLegacyPairKey(player[ALLIANCE], player[PLAYER]));
+        if (playerId) playerIds.add(playerId);
+    });
+    return Array.from(playerIds);
+}
+
+/**
+ * Remaps a legacy tracking map keyed by name strings to player IDs.
+ * @param {Object<string, boolean>} legacyMap - Legacy tracking map.
+ * @param {Map<string, string>} legacyKeyToPlayerId - Legacy key map.
+ * @param {Array<string>} warnings - Migration warnings to append to.
+ * @param {string} mapName - Tracking map name for warnings.
+ * @returns {Object<string, boolean>} Remapped tracking map.
+ */
+function remapLegacyTrackingMap(legacyMap, legacyKeyToPlayerId, warnings, mapName) {
+    /** @type {Object<string, boolean>} */
+    const remapped = {};
+    const knownIds = new Set(legacyKeyToPlayerId.values());
+    Object.entries(legacyMap || {}).forEach(([key, value]) => {
+        const playerId = legacyKeyToPlayerId.get(key) || (knownIds.has(key) ? key : null);
+        if (!playerId) {
+            warnings.push(`Dropped unresolved entry "${key}" from ${mapName}.`);
+            return;
+        }
+        remapped[playerId] = Boolean(value);
+    });
+    return remapped;
+}
+
+/**
+ * Merges legacy playerAssignments flags into ID-keyed tracking maps.
+ * @param {Object<string, {ministerAssigned: boolean, advisorAssigned: boolean}>} legacyAssignments - Legacy playerAssignments.
+ * @param {Map<string, string>} legacyKeyToPlayerId - Legacy key map.
+ * @param {Object} normalized - New normalized data object.
+ * @param {Array<string>} warnings - Migration warnings to append to.
+ * @returns {void}
+ */
+function mergeLegacyPlayerAssignments(legacyAssignments, legacyKeyToPlayerId, normalized, warnings) {
+    if (!legacyAssignments) return;
+    Object.entries(legacyAssignments).forEach(([key, flags]) => {
+        const playerId = legacyKeyToPlayerId.get(key);
+        if (!playerId) {
+            warnings.push(`Dropped unresolved playerAssignments entry "${key}".`);
+            return;
+        }
+        if (flags && flags.ministerAssigned) {
+            normalized.constructionAssignments[playerId] = true;
+            normalized.researchAssignments[playerId] = true;
+        }
+        if (flags && flags.advisorAssigned) {
+            normalized.trainingAssignments[playerId] = true;
+        }
+    });
+}
+
+/**
+ * Fills missing schedule defaults on normalized data.
+ * @param {Object} data - Normalized scheduler data to modify.
+ * @returns {Object} The same data object with defaults applied.
+ */
+function normalizeSchedulerSettings(data) {
+    data.schemaVersion = DATA_SCHEMA_VERSION;
+    data.constructionKingDay = data.constructionKingDay ?? 1;
+    data.researchKingDay = data.researchKingDay ?? 2;
+    data.currentDay = data.currentDay ?? 0;
+    data.generateDay4Ministers = data.generateDay4Ministers ?? true;
+    data.generateDay5Assignment = data.generateDay5Assignment ?? true;
+    if (data.minHours !== undefined) {
+        data.minDays = data.minHours;
+        delete data.minHours;
+    }
+    data.minDays = data.minDays ?? 10;
+    data.assignments = data.assignments || {};
+    [1, 2, 3, 4, 5].forEach(day => {
+        const dayAssignments = data.assignments[day] || {};
+        data.assignments[day] = {
+            ministers: Array.isArray(dayAssignments.ministers) ? dayAssignments.ministers : [],
+            advisors: Array.isArray(dayAssignments.advisors) ? dayAssignments.advisors : []
+        };
+    });
+    data.waitingLists = data.waitingLists || {};
+    [1, 2, 4, 5].forEach(day => {
+        data.waitingLists[day] = Array.isArray(data.waitingLists[day]) ? data.waitingLists[day] : [];
+    });
+    data.constructionAssignments = data.constructionAssignments || {};
+    data.researchAssignments = data.researchAssignments || {};
+    data.trainingAssignments = data.trainingAssignments || {};
+    data.filteredOutPlayerIds = Array.isArray(data.filteredOutPlayerIds) ? data.filteredOutPlayerIds : [];
+    data.errors = Array.isArray(data.errors) ? data.errors : [];
+    return data;
+}
+
+/**
+ * Gets the maximum numeric record ID from a record table.
+ * @param {Object<string, Object>} records - Table keyed by ID.
+ * @returns {number} Maximum numeric ID or 0.
+ */
+function getMaxNumericRecordId(records) {
+    return Object.values(records || {}).reduce((maxId, record) => {
+        const numericId = parseInt(record && record.id, 10);
+        return !isNaN(numericId) && numericId > maxId ? numericId : maxId;
+    }, 0);
+}
+
+/**
+ * Ensures sequential ID counters are greater than all existing record IDs.
+ * @param {Object} data - Normalized scheduler data to modify.
+ * @returns {Object} The same data object with normalized counters.
+ */
+function normalizeSchedulerCounters(data) {
+    data.nextAllianceId = Math.max(parseInt(data.nextAllianceId, 10) || 1, getMaxNumericRecordId(data.alliances) + 1);
+    data.nextPlayerId = Math.max(parseInt(data.nextPlayerId, 10) || 1, getMaxNumericRecordId(data.players) + 1);
+    return data;
+}
+
+/**
+ * Normalizes already-migrated v2 scheduler data.
+ * @param {Object} data - Scheduler data in v2 shape.
+ * @returns {Object} Normalized data.
+ */
+function normalizeV2SchedulerData(data) {
+    const normalized = JSON.parse(JSON.stringify(data));
+    delete normalized.rawPlayers;
+    delete normalized.processedPlayers;
+    delete normalized.filteredOut;
+    delete normalized.playerAssignments;
+    normalized.alliances = normalized.alliances || {};
+    normalized.players = normalized.players || {};
+    Object.keys(normalized.alliances).forEach(allianceId => {
+        const alliance = normalized.alliances[allianceId] || {};
+        normalized.alliances[allianceId] = { id: allianceId, name: String(alliance.name ?? '') };
+    });
+    Object.keys(normalized.players).forEach(playerId => {
+        const player = normalized.players[playerId] || {};
+        normalized.players[playerId] = buildCanonicalPlayerRecord(playerId, player.allianceId, player);
+    });
+    normalizeSchedulerSettings(normalized);
+    return normalizeSchedulerCounters(normalized);
+}
+
+/**
+ * Migrates legacy name-string scheduler data into the ID-based schema.
+ * @param {Object} legacyData - Legacy scheduler data.
+ * @returns {Object} Migrated normalized v2 data.
+ */
+function migrateLegacySchedulerData(legacyData) {
+    const normalized = JSON.parse(JSON.stringify(legacyData));
+    delete normalized.rawPlayers;
+    delete normalized.processedPlayers;
+    delete normalized.filteredOut;
+    delete normalized.playerAssignments;
+    /** @type {Array<string>} */
+    const warnings = Array.isArray(normalized.errors) ? normalized.errors.slice() : [];
+    const pairMap = collectLegacyPlayerPairs(legacyData);
+    normalized.alliances = {};
+    normalized.players = {};
+    /** @type {Map<string, string>} */
+    const allianceIdByName = new Map();
+    /** @type {Map<string, string>} */
+    const pairKeyToPlayerId = new Map();
+    let nextAllianceId = 1;
+    let nextPlayerId = 1;
+    pairMap.forEach((entry, pairKey) => {
+        let allianceId = allianceIdByName.get(entry.allianceName);
+        if (!allianceId) {
+            allianceId = String(nextAllianceId++);
+            allianceIdByName.set(entry.allianceName, allianceId);
+            normalized.alliances[allianceId] = { id: allianceId, name: entry.allianceName };
+        }
+        const rawFields = buildLegacyPlayerFields(entry, warnings);
+        const playerId = String(nextPlayerId++);
+        normalized.players[playerId] = buildCanonicalPlayerRecord(playerId, allianceId, rawFields);
+        pairKeyToPlayerId.set(pairKey, playerId);
+    });
+    normalized.nextAllianceId = nextAllianceId;
+    normalized.nextPlayerId = nextPlayerId;
+    const legacyKeyToPlayerId = buildLegacyKeyToPlayerIdMap(pairMap, pairKeyToPlayerId, warnings);
+    normalized.assignments = remapLegacyAssignments(legacyData.assignments, pairKeyToPlayerId);
+    normalized.waitingLists = remapLegacyWaitingLists(legacyData.waitingLists, pairKeyToPlayerId);
+    normalized.filteredOutPlayerIds = remapLegacyFilteredOut(legacyData.filteredOut, pairKeyToPlayerId);
+    normalized.constructionAssignments = remapLegacyTrackingMap(legacyData.constructionAssignments, legacyKeyToPlayerId, warnings, 'constructionAssignments');
+    normalized.researchAssignments = remapLegacyTrackingMap(legacyData.researchAssignments, legacyKeyToPlayerId, warnings, 'researchAssignments');
+    normalized.trainingAssignments = remapLegacyTrackingMap(legacyData.trainingAssignments, legacyKeyToPlayerId, warnings, 'trainingAssignments');
+    mergeLegacyPlayerAssignments(legacyData.playerAssignments, legacyKeyToPlayerId, normalized, warnings);
+    normalized.errors = warnings;
+    normalizeSchedulerSettings(normalized);
+    return normalizeSchedulerCounters(normalized);
+}
+
+/**
+ * Dispatches scheduler data to the correct migration/normalization path.
+ * @param {Object} data - Loaded or imported scheduler data.
+ * @returns {Object} Normalized v2 data.
+ */
+function migrateSchedulerData(data) {
+    if (data && data.schemaVersion === DATA_SCHEMA_VERSION && data.players && data.alliances) {
+        return normalizeV2SchedulerData(data);
+    }
+    return migrateLegacySchedulerData(data);
+}
+
+/**
+ * Resets the global schedulerData object to defaults before loading.
+ * @returns {void}
+ */
+function resetSchedulerDataState() {
+    Object.keys(schedulerData).forEach(key => delete schedulerData[key]);
+    Object.assign(schedulerData, {
+        schemaVersion: DATA_SCHEMA_VERSION,
+        alliances: {},
+        players: {},
+        nextAllianceId: 1,
+        nextPlayerId: 1,
+        processedPlayers: [],
+        assignments: { 1: {ministers: [], advisors: []}, 2: {ministers: [], advisors: []}, 3: {ministers: [], advisors: []}, 4: {ministers: [], advisors: []}, 5: {ministers: [], advisors: []} },
+        waitingLists: { 1: [], 2: [], 4: [], 5: [] },
+        filteredOutPlayerIds: [],
+        errors: [],
+        constructionAssignments: {},
+        researchAssignments: {},
+        trainingAssignments: {},
+        minDays: 10,
+        creationTimeMS: 0,
+        lastModifiedTimeMS: 0,
+        constructionKingDay: 1,
+        researchKingDay: 2,
+        generateDay4Ministers: true,
+        generateDay5Assignment: true,
+        currentDay: 0
+    });
+}
+
+/**
+ * Reports missing player/alliance references as data errors.
+ * @returns {void}
+ */
+function validateSchedulerDataReferences() {
+    /** @type {Set<string>} */
+    const missingPlayerIds = new Set();
+    const playerIds = new Set(Object.keys(schedulerData.players));
+    Object.values(schedulerData.assignments).forEach(dayAssignments => {
+        if (!dayAssignments) return;
+        (dayAssignments.ministers || []).concat(dayAssignments.advisors || []).forEach(appointment => {
+            if (appointment.playerId && !playerIds.has(appointment.playerId)) missingPlayerIds.add(appointment.playerId);
+        });
+    });
+    Object.values(schedulerData.waitingLists).forEach(waitingList => {
+        (waitingList || []).forEach(waitingPlayer => {
+            if (waitingPlayer.playerId && !playerIds.has(waitingPlayer.playerId)) missingPlayerIds.add(waitingPlayer.playerId);
+        });
+    });
+    schedulerData.filteredOutPlayerIds.forEach(playerId => {
+        if (!playerIds.has(playerId)) missingPlayerIds.add(playerId);
+    });
+    [schedulerData.constructionAssignments, schedulerData.researchAssignments, schedulerData.trainingAssignments].forEach(trackingMap => {
+        Object.keys(trackingMap).forEach(playerId => {
+            if (!playerIds.has(playerId)) missingPlayerIds.add(playerId);
+        });
+    });
+    missingPlayerIds.forEach(playerId => addError(`Missing player record for ID ${playerId}.`));
+    Object.values(schedulerData.players).forEach(player => {
+        if (player.allianceId && !getAllianceRecord(player.allianceId)) {
+            addError(`Player ${player.id} references missing alliance ID ${player.allianceId}.`);
+        }
+    });
+}
+
+/**
+ * Syncs schedule setting inputs from schedulerData.
+ * @returns {void}
+ */
+function syncSchedulerInputs() {
     const minDaysInput = document.getElementById('minDaysInput');
-    if (minDaysInput) {
-        minDaysInput.value = schedulerData.minDays || 10;
-    }
+    if (minDaysInput) minDaysInput.value = schedulerData.minDays || 10;
     const constructionDayInput = document.getElementById('constructionKingDay');
-    if (constructionDayInput) {
-        constructionDayInput.value = schedulerData.constructionKingDay;
-    }
+    if (constructionDayInput) constructionDayInput.value = schedulerData.constructionKingDay;
     const researchDayInput = document.getElementById('researchKingDay');
-    if (researchDayInput) {
-        researchDayInput.value = schedulerData.researchKingDay;
-    }
+    if (researchDayInput) researchDayInput.value = schedulerData.researchKingDay;
     const generateDay4Input = document.getElementById('generateDay4Ministers');
-    if (generateDay4Input) {
-        generateDay4Input.checked = schedulerData.generateDay4Ministers;
-    }
+    if (generateDay4Input) generateDay4Input.checked = schedulerData.generateDay4Ministers;
     const generateDay5Input = document.getElementById('generateDay5Assignment');
-    if (generateDay5Input) {
-        generateDay5Input.checked = schedulerData.generateDay5Assignment;
-    }
+    if (generateDay5Input) generateDay5Input.checked = schedulerData.generateDay5Assignment;
+}
 
-    // Render the UI
+/**
+ * Loads the scheduler system with the provided data, migrating legacy shapes.
+ * Populates the internal state and updates the UI.
+ * @param {SchedulerData|Object} data - The scheduler data to load.
+ * @returns {void}
+ */
+function loadSchedulerSystem(data) {
+    const normalizedData = migrateSchedulerData(data);
+    resetSchedulerDataState();
+    Object.assign(schedulerData, normalizedData);
+    refreshProcessedPlayers();
+    validateSchedulerDataReferences();
+    syncSchedulerInputs();
     renderUI(schedulerData);
     console.log(`Loaded scheduler data created at ${new Date(data.creationTimeMS).toLocaleString()}`);
+}
+
+/**
+ * Builds a canonical snapshot of schedulerData for persistence/export.
+ * @returns {Object} Serializable canonical data excluding derived processedPlayers.
+ */
+function serializeSchedulerData() {
+    return {
+        schemaVersion: DATA_SCHEMA_VERSION,
+        alliances: JSON.parse(JSON.stringify(schedulerData.alliances)),
+        players: JSON.parse(JSON.stringify(schedulerData.players)),
+        nextAllianceId: schedulerData.nextAllianceId,
+        nextPlayerId: schedulerData.nextPlayerId,
+        assignments: JSON.parse(JSON.stringify(schedulerData.assignments)),
+        waitingLists: JSON.parse(JSON.stringify(schedulerData.waitingLists)),
+        filteredOutPlayerIds: schedulerData.filteredOutPlayerIds.slice(),
+        constructionAssignments: { ...schedulerData.constructionAssignments },
+        researchAssignments: { ...schedulerData.researchAssignments },
+        trainingAssignments: { ...schedulerData.trainingAssignments },
+        minDays: schedulerData.minDays,
+        creationTimeMS: schedulerData.creationTimeMS,
+        lastModifiedTimeMS: schedulerData.lastModifiedTimeMS,
+        constructionKingDay: schedulerData.constructionKingDay,
+        researchKingDay: schedulerData.researchKingDay,
+        generateDay4Ministers: schedulerData.generateDay4Ministers,
+        generateDay5Assignment: schedulerData.generateDay5Assignment,
+        currentDay: schedulerData.currentDay,
+        errors: schedulerData.errors.slice()
+    };
+}
+
+/**
+ * Saves a canonical snapshot of current schedulerData to persistent storage.
+ * @returns {Promise<void>}
+ */
+async function saveCurrentSchedulerData() {
+    await saveSchedulerData(serializeSchedulerData());
 }
 
 /**
@@ -1609,7 +2540,7 @@ function exportSchedulerData() {
         return;
     }
     
-    const dataStr = JSON.stringify(schedulerData, null, 2);
+    const dataStr = JSON.stringify(serializeSchedulerData(), null, 2);
     const blob = new Blob([dataStr], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     
@@ -1630,7 +2561,12 @@ function exportSchedulerData() {
  */
 function isValidSchedulerData(data) {
     if (!data || typeof data !== 'object') return false;
-    const requiredFields = ['rawPlayers', 'processedPlayers', 'assignments', 'creationTimeMS'];
+    const isV2 = data.schemaVersion === DATA_SCHEMA_VERSION &&
+        Object.prototype.hasOwnProperty.call(data, 'players') &&
+        Object.prototype.hasOwnProperty.call(data, 'alliances');
+    const requiredFields = isV2
+        ? ['players', 'alliances', 'assignments', 'creationTimeMS']
+        : ['rawPlayers', 'processedPlayers', 'assignments', 'creationTimeMS'];
     const hasThreshold = Object.prototype.hasOwnProperty.call(data, 'minDays') || Object.prototype.hasOwnProperty.call(data, 'minHours');
     return requiredFields.every(field => Object.prototype.hasOwnProperty.call(data, field)) && hasThreshold;
 }
@@ -1647,23 +2583,43 @@ document.addEventListener('DOMContentLoaded', () => {
     new bootstrap.Modal(document.getElementById('assignmentModal'));
     // @ts-ignore
     new bootstrap.Modal(document.getElementById('removeUserModal'));
+    // @ts-ignore
+    new bootstrap.Modal(document.getElementById('renameEntityModal'));
+
+    // Populate alliance choices whenever the Add Player modal opens.
+    document.getElementById('addPlayerModal').addEventListener('show.bs.modal', function() {
+        if (!this.getAttribute('data-edit-player-id')) {
+            populateAllianceSelect(null);
+        }
+    });
 
     // Reset addPlayerModal to "Add Player" state after close
     document.getElementById('addPlayerModal').addEventListener('hidden.bs.modal', function() {
         const modal = document.getElementById('addPlayerModal');
-        modal.removeAttribute('data-edit-alliance');
-        modal.removeAttribute('data-edit-player');
+        modal.removeAttribute('data-edit-player-id');
         document.querySelector('#addPlayerModal .modal-title').textContent = 'Add Player';
         const submitBtn = document.querySelector('#addPlayerModal .btn-primary');
         submitBtn.textContent = 'Add Player';
         submitBtn.onclick = submitAddPlayer;
         document.getElementById('addPlayerForm').reset();
+        handleAllianceSelectChange();
     });
+
+    document.getElementById('renameEntityModal').addEventListener('hidden.bs.modal', resetRenameDialog);
+
+    document.getElementById('slotAssignFilterInput').addEventListener('input', populateSlotAssignPlayerList);
+    document.getElementById('slotAssignFilterInput').addEventListener('keydown', function(event) {
+        if (event.key === 'Escape') {
+            event.preventDefault();
+            clearSlotAssignFilter();
+        }
+    });
+    document.getElementById('slotAssignClearFilter').addEventListener('click', clearSlotAssignFilter);
 
     // Current day selector event listener
     document.getElementById('currentDaySelect').addEventListener('change', async function() {
         schedulerData.currentDay = parseInt(this.value);
-        await saveSchedulerData(schedulerData);
+        await saveCurrentSchedulerData();
     });
 
     // Player Form modal and copy functionality
@@ -1735,8 +2691,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 if (isValidSchedulerData(data)) {
                     loadSchedulerSystem(data);
-                    // Save to OPFS
-                    await saveSchedulerData(data);
+                    // Save normalized data to OPFS
+                    await saveCurrentSchedulerData();
                 } else {
                     alert('Invalid scheduler data file. Missing required fields.');
                 }
@@ -1755,347 +2711,468 @@ document.addEventListener('DOMContentLoaded', () => {
 // --- Management Logic ---
 
 /**
- * Handles the "Add Player" form submission.
- * Parses input, allocates speedups, filters, and attempts to find slots.
- * Updates UI and notifies the user.
+ * Shows a management notification banner.
+ * @param {string} message - Message text.
+ * @param {string} alertClass - Bootstrap alert class string.
+ * @returns {void}
  */
-function submitAddPlayer() {
-    const form = document.getElementById('addPlayerForm');
-    // @ts-ignore
-    const formData = new FormData(form);
+function showManagementNotification(message, alertClass) {
+    const notification = document.getElementById('assignmentNotification');
+    if (!notification) return;
+    document.getElementById('assignmentNotificationText').textContent = message;
+    notification.className = alertClass;
+    notification.style.display = 'block';
+}
 
-    // Create new player object
+/**
+ * Shows a management error notification.
+ * @param {string} message - Error message.
+ * @returns {void}
+ */
+function showManagementError(message) {
+    showManagementNotification(message, 'alert alert-danger alert-dismissible fade show');
+}
+
+/**
+ * Populates the Add/Edit Player alliance dropdown.
+ * @param {string|null} selectedAllianceId - Alliance ID to preselect.
+ * @returns {void}
+ */
+function populateAllianceSelect(selectedAllianceId) {
+    const select = document.getElementById('playerAllianceSelect');
+    if (!select) return;
+    select.innerHTML = '';
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = 'Select alliance...';
+    select.appendChild(placeholder);
+    const alliances = getAllianceList();
+    alliances.forEach(alliance => {
+        const option = document.createElement('option');
+        option.value = alliance.id;
+        option.textContent = getFormattedAllianceLabel(alliance.id);
+        select.appendChild(option);
+    });
+    const createOption = document.createElement('option');
+    createOption.value = '__new__';
+    createOption.textContent = 'Create new alliance...';
+    select.appendChild(createOption);
+    select.value = selectedAllianceId || (alliances.length === 0 ? '__new__' : '');
+    handleAllianceSelectChange();
+}
+
+/**
+ * Shows or hides the new alliance name input based on dropdown selection.
+ * @returns {void}
+ */
+function handleAllianceSelectChange() {
+    const select = document.getElementById('playerAllianceSelect');
+    const input = document.getElementById('newAllianceNameInput');
+    if (!select || !input) return;
+    input.style.display = select.value === '__new__' ? 'block' : 'none';
+}
+
+/**
+ * Resolves the alliance selection from the player form into an existing or new alliance.
+ * @param {FormData} formData - Player form data.
+ * @returns {{allianceId: string|null, allianceName: string, isNewAlliance: boolean}|null} Selection or null when invalid.
+ */
+function resolveAllianceSelectionFromForm(formData) {
+    const selectedValue = String(formData.get('allianceId') || '');
+    if (selectedValue === '__new__') {
+        const newName = String(formData.get('newAllianceName') || '').trim();
+        if (!newName) return null;
+        const existingId = findAllianceIdByName(newName);
+        if (existingId) {
+            return { allianceId: existingId, allianceName: newName, isNewAlliance: false };
+        }
+        return { allianceId: null, allianceName: newName, isNewAlliance: true };
+    }
+    if (!selectedValue || !getAllianceRecord(selectedValue)) return null;
+    return { allianceId: selectedValue, allianceName: getAllianceName(selectedValue), isNewAlliance: false };
+}
+
+/**
+ * Reads the Add/Edit Player form into raw player fields.
+ * @returns {{formData: FormData, rawFields: Object}} Form data and raw fields.
+ */
+function readPlayerFormFields() {
+    const form = document.getElementById('addPlayerForm');
+    const formData = new FormData(form);
+    /** @type {Array<string>} */
     const checkedCategories = [];
     if (formData.get('useSoldierTraining')) checkedCategories.push('Soldier Training');
     if (formData.get('useConstruction')) checkedCategories.push('Construction');
     if (formData.get('useResearch')) checkedCategories.push('Research');
-
-    const newPlayer = {
-        [ALLIANCE]: formData.get('alliance'),
-        [PLAYER]: formData.get('player'),
-        [GENERAL_SPEEDUPS]: parseFloat(formData.get('generalSpeedups').toString()) || 0,
+    /** @type {Object} */
+    const rawFields = {
+        [PLAYER]: String(formData.get('player') || '').trim(),
+        [GENERAL_SPEEDUPS]: parseFloat(String(formData.get('generalSpeedups') || '0')) || 0,
         [GENERAL_USED_FOR]: checkedCategories.join(', '),
-        [SOLDIER_TRAINING]: parseFloat(formData.get('soldierTraining').toString()) || 0,
-        [CONSTRUCTION]: parseFloat(formData.get('construction').toString()) || 0,
-        [RESEARCH]: parseFloat(formData.get('research').toString()) || 0,
-        [TRUEGOLD_PIECES]: parseFloat(formData.get('truegoldPieces').toString()) || 0,
-        [TEMPERED_TRUEGOLD]: parseFloat(formData.get('temperedTrueGold').toString()) || 0,
-        [TRUEGOLD_DUST]: parseFloat(formData.get('trueGoldDust').toString()) || 0,
-        [TIME_SLOT_START_UTC]: normalizeTime(formData.get('timeSlotStartUtc').toString()) || '00:00',
-        [TIME_SLOT_END_UTC]: normalizeTime(formData.get('timeSlotEndUtc').toString()) || '23:59',
-        [ALL_TIMES]: formData.get('allTimes')
+        [SOLDIER_TRAINING]: parseFloat(String(formData.get('soldierTraining') || '0')) || 0,
+        [CONSTRUCTION]: parseFloat(String(formData.get('construction') || '0')) || 0,
+        [RESEARCH]: parseFloat(String(formData.get('research') || '0')) || 0,
+        [TRUEGOLD_PIECES]: parseFloat(String(formData.get('truegoldPieces') || '0')) || 0,
+        [TEMPERED_TRUEGOLD]: parseFloat(String(formData.get('temperedTrueGold') || '0')) || 0,
+        [TRUEGOLD_DUST]: parseFloat(String(formData.get('trueGoldDust') || '0')) || 0,
+        [TIME_SLOT_START_UTC]: normalizeTime(String(formData.get('timeSlotStartUtc') || '')) || '00:00',
+        [TIME_SLOT_END_UTC]: normalizeTime(String(formData.get('timeSlotEndUtc') || '')) || '23:59',
+        [ALL_TIMES]: String(formData.get('allTimes') || '')
     };
-    
-    // Parse time ranges
-    // @ts-ignore
-    newPlayer.availableTimeRanges = parseTimeRanges(newPlayer[ALL_TIMES]);
-    // @ts-ignore
-    const overallRanges = parseTimeRanges(`${newPlayer[TIME_SLOT_START_UTC]}-${newPlayer[TIME_SLOT_END_UTC]}`);
-    newPlayer.availableTimeRanges = mergeAdjacentRanges(unionTimeRanges(overallRanges.concat(newPlayer.availableTimeRanges)));
+    rawFields.availableTimeRanges = parseTimeRanges(rawFields[ALL_TIMES]);
+    const overallRanges = parseTimeRanges(`${rawFields[TIME_SLOT_START_UTC]}-${rawFields[TIME_SLOT_END_UTC]}`);
+    rawFields.availableTimeRanges = mergeAdjacentRanges(unionTimeRanges(overallRanges.concat(rawFields.availableTimeRanges)));
+    return { formData, rawFields };
+}
 
-    // Validate time ranges
-    // @ts-ignore
-    if (newPlayer.availableTimeRanges.length === 0) {
-        const alliance = formData.get('alliance') || 'Unknown';
-        const playerName = formData.get('player') || 'Unknown';
-        document.getElementById('assignmentNotificationText').textContent = 
-            `No valid time formats found for player ${playerName} (${alliance}).`;
-        const alert = document.getElementById('assignmentNotification');
-        alert.className = 'alert alert-danger alert-dismissible fade show';
-        alert.style.display = 'block';
+/**
+ * Validates the player form fields and returns the resolved alliance selection.
+ * @param {FormData} formData - Player form data.
+ * @param {Object} rawFields - Parsed raw player fields.
+ * @returns {{allianceId: string|null, allianceName: string, isNewAlliance: boolean}|null} Selection or null when invalid.
+ */
+function validatePlayerFormInput(formData, rawFields) {
+    if (!rawFields[PLAYER]) {
+        showManagementError('Player name is required.');
+        return null;
+    }
+    const selection = resolveAllianceSelectionFromForm(formData);
+    if (!selection) {
+        showManagementError('Please select an alliance or enter a new alliance name.');
+        return null;
+    }
+    if (!rawFields.availableTimeRanges || rawFields.availableTimeRanges.length === 0) {
+        const allianceLabel = selection.allianceId ? getAllianceName(selection.allianceId) : selection.allianceName;
+        showManagementError(`No valid time formats found for player ${rawFields[PLAYER]} (${allianceLabel}).`);
+        return null;
+    }
+    return selection;
+}
+
+/**
+ * Warns when a player name duplicates another player in the same alliance.
+ * @param {string} allianceId - Alliance ID.
+ * @param {string} playerName - Player name.
+ * @param {string|null} excludePlayerId - Player ID to exclude from the duplicate check.
+ * @returns {boolean} True when it is safe to continue.
+ */
+function confirmDuplicatePlayerName(allianceId, playerName, excludePlayerId) {
+    const duplicate = findDuplicatePlayer(allianceId, playerName, excludePlayerId);
+    if (!duplicate) return true;
+    return window.confirm(`A player named "${playerName}" already exists in alliance "${getAllianceName(allianceId)}". Continue anyway?`);
+}
+
+/**
+ * Warns when an alliance name duplicates another alliance.
+ * @param {string} allianceName - Alliance name.
+ * @param {string|null} excludeAllianceId - Alliance ID to exclude from the duplicate check.
+ * @returns {boolean} True when it is safe to continue.
+ */
+function confirmDuplicateAllianceName(allianceName, excludeAllianceId) {
+    const duplicate = findDuplicateAlliance(allianceName, excludeAllianceId);
+    if (!duplicate) return true;
+    return window.confirm(`An alliance named "${allianceName}" already exists. Continue anyway?`);
+}
+
+/** @type {{entityType: string, entityId: string}|null} */
+let currentRenameTarget = null;
+
+/**
+ * Opens the shared rename dialog for a player or alliance.
+ * @param {string} entityType - 'player' or 'alliance'.
+ * @param {string} entityId - Target entity ID.
+ * @returns {void}
+ */
+function openRenameDialog(entityType, entityId) {
+    let currentName = '';
+    if (entityType === 'player') {
+        const player = getPlayerRecord(entityId);
+        if (!player) return;
+        currentName = player[PLAYER];
+        document.getElementById('renameEntityModalTitle').textContent = 'Rename Player';
+        document.getElementById('renameEntityLabel').textContent = 'Player Name';
+        document.getElementById('renameEntityHelp').textContent = 'Changes the player name in every schedule, waiting list, message, and export.';
+    } else {
+        const alliance = getAllianceRecord(entityId);
+        if (!alliance) return;
+        currentName = alliance.name;
+        document.getElementById('renameEntityModalTitle').textContent = 'Rename Alliance';
+        document.getElementById('renameEntityLabel').textContent = 'Alliance Name';
+        document.getElementById('renameEntityHelp').textContent = 'Changes the alliance name in every schedule, waiting list, message, and export.';
+    }
+    currentRenameTarget = { entityType, entityId };
+    document.getElementById('renameEntityInput').value = currentName;
+    new bootstrap.Modal(document.getElementById('renameEntityModal')).show();
+}
+
+/**
+ * Resets the shared rename dialog state after it closes.
+ * @returns {void}
+ */
+function resetRenameDialog() {
+    currentRenameTarget = null;
+    const input = document.getElementById('renameEntityInput');
+    if (input) input.value = '';
+}
+
+/**
+ * Applies the rename dialog change to the canonical table and rerenders.
+ * @returns {void}
+ */
+function submitRenameEntity() {
+    if (!currentRenameTarget) return;
+    const newName = (document.getElementById('renameEntityInput').value || '').trim();
+    if (!newName) {
+        document.getElementById('renameEntityHelp').textContent = 'Name cannot be empty.';
         return;
     }
+    const { entityType, entityId } = currentRenameTarget;
+    if (entityType === 'player') {
+        const player = getPlayerRecord(entityId);
+        if (!player) return;
+        if (player[PLAYER] === newName) {
+            bootstrap.Modal.getInstance(document.getElementById('renameEntityModal'))?.hide();
+            return;
+        }
+        if (!confirmDuplicatePlayerName(player.allianceId, newName, player.id)) return;
+        renamePlayerRecord(entityId, newName);
+        refreshProcessedPlayers();
+        finishManagementAction(`Renamed player to ${getPlayerDisplayName(entityId)}.`);
+    } else {
+        const alliance = getAllianceRecord(entityId);
+        if (!alliance) return;
+        if (alliance.name === newName) {
+            bootstrap.Modal.getInstance(document.getElementById('renameEntityModal'))?.hide();
+            return;
+        }
+        if (!confirmDuplicateAllianceName(newName, entityId)) return;
+        renameAllianceRecord(entityId, newName);
+        finishManagementAction(`Renamed alliance to ${newName}.`);
+    }
+}
 
-    // 1. Allocate General Speedups
-    // @ts-ignore
-    allocateGeneralSpeedups(newPlayer);
-    
-    // Add to rawPlayers and processedPlayers
-    // @ts-ignore
-    schedulerData.rawPlayers.push(JSON.parse(JSON.stringify(newPlayer)));
-    // @ts-ignore
-    schedulerData.processedPlayers.push(newPlayer);
-    
-    // Initialize assignment tracking
-    // @ts-ignore
-    const playerId = `${newPlayer[PLAYER]}-${newPlayer[ALLIANCE]}`;
+/**
+ * Finds the first available slot for a player on a day/role.
+ * @param {PlayerObject} player - Processed player object.
+ * @param {number} day - Day number.
+ * @param {string} role - 'ministers' or 'advisors'.
+ * @param {Array<TimeRange>} slots - Time slots to search.
+ * @returns {TimeRange|null} First available slot or null.
+ */
+function findFirstAvailableSlot(player, day, role, slots) {
+    const takenStarts = new Set((schedulerData.assignments[day][role] || []).map(appointment => appointment.start));
+    return slots.find(slot => !takenStarts.has(slot.start) && isSlotAvailable(player, slot.start, slot.end)) || null;
+}
+
+/**
+ * Creates an appointment snapshot for a player and slot.
+ * @param {PlayerObject} player - Processed player object.
+ * @param {TimeRange} slot - Time slot.
+ * @param {string|number} speedupsValue - Display speedups value.
+ * @param {Object} [extraFields] - Additional appointment fields.
+ * @returns {Appointment} Appointment object.
+ */
+function createPlayerAppointment(player, slot, speedupsValue, extraFields = {}) {
+    return {
+        start: slot.start,
+        end: slot.end,
+        playerId: player.id,
+        speedups: speedupsValue,
+        truegold: player[TRUEGOLD_PIECES],
+        temperedTrueGold: player[TEMPERED_TRUEGOLD] || 0,
+        trueGoldDust: player[TRUEGOLD_DUST] || 0,
+        ...extraFields
+    };
+}
+
+/**
+ * Initializes tracking-map flags for a newly added processed player.
+ * @param {PlayerObject} player - Processed player object.
+ * @param {number} minDays - Minimum speedup days threshold.
+ * @returns {void}
+ */
+function initializeAddedPlayerTracking(player, minDays) {
+    if (player[CONSTRUCTION] + player[RESEARCH] >= minDays) {
+        schedulerData.constructionAssignments[player.id] = false;
+        schedulerData.researchAssignments[player.id] = false;
+    }
+    if (player[SOLDIER_TRAINING] >= minDays) {
+        schedulerData.trainingAssignments[player.id] = false;
+    }
+}
+
+/**
+ * Attempts incremental construction scheduling for a newly added player.
+ * @param {PlayerObject} player - Processed player object.
+ * @param {number} minDays - Minimum speedup days threshold.
+ * @param {number} constructDay - Construction king day.
+ * @param {Array<TimeRange>} slots - Time slots.
+ * @param {Array<{day: number, role: string, slotStr: string}>} assignmentsMade - Collector for made assignments.
+ * @returns {void}
+ */
+function tryAssignAddedPlayerConstruction(player, minDays, constructDay, slots, assignmentsMade) {
+    if (constructDay > schedulerData.currentDay && player[CONSTRUCTION] >= minDays && !schedulerData.constructionAssignments[player.id]) {
+        const slot = findFirstAvailableSlot(player, constructDay, 'ministers', slots);
+        if (slot) {
+            schedulerData.assignments[constructDay].ministers.push(createPlayerAppointment(player, slot, `${Math.round(player[CONSTRUCTION])}`));
+            schedulerData.constructionAssignments[player.id] = true;
+            assignmentsMade.push({ day: constructDay, role: 'ministers', slotStr: `${slot.start}-${slot.end}` });
+        }
+    }
+    if (!schedulerData.constructionAssignments[player.id]) {
+        const fallbackDays = [1, 2, 5].filter(day => day !== constructDay && day > schedulerData.currentDay);
+        for (const day of fallbackDays) {
+            const slot = findFirstAvailableSlot(player, day, 'ministers', slots);
+            if (slot) {
+                schedulerData.assignments[day].ministers.push(createPlayerAppointment(player, slot, `${Math.round(player[CONSTRUCTION])}`));
+                schedulerData.constructionAssignments[player.id] = true;
+                assignmentsMade.push({ day: day, role: 'ministers', slotStr: `${slot.start}-${slot.end}` });
+                break;
+            }
+        }
+    }
+}
+
+/**
+ * Attempts incremental research scheduling for a newly added player.
+ * @param {PlayerObject} player - Processed player object.
+ * @param {number} minDays - Minimum speedup days threshold.
+ * @param {number} researchDay - Research king day.
+ * @param {Array<TimeRange>} slots - Time slots.
+ * @param {Array<{day: number, role: string, slotStr: string}>} assignmentsMade - Collector for made assignments.
+ * @returns {void}
+ */
+function tryAssignAddedPlayerResearch(player, minDays, researchDay, slots, assignmentsMade) {
+    if (!(researchDay > schedulerData.currentDay && player[RESEARCH] >= minDays && !schedulerData.researchAssignments[player.id])) return;
+    const primarySlot = findFirstAvailableSlot(player, researchDay, 'ministers', slots);
+    if (primarySlot) {
+        schedulerData.assignments[researchDay].ministers.push(createPlayerAppointment(player, primarySlot, `${Math.round(player[RESEARCH])}`));
+        schedulerData.researchAssignments[player.id] = true;
+        assignmentsMade.push({ day: researchDay, role: 'ministers', slotStr: `${primarySlot.start}-${primarySlot.end}` });
+        return;
+    }
+    const fallbackDays = [1, 2, 5].filter(day => day !== researchDay && day > schedulerData.currentDay);
+    for (const day of fallbackDays) {
+        const slot = findFirstAvailableSlot(player, day, 'ministers', slots);
+        if (slot) {
+            schedulerData.assignments[day].ministers.push(createPlayerAppointment(player, slot, `${Math.round(player[RESEARCH])}`));
+            schedulerData.researchAssignments[player.id] = true;
+            assignmentsMade.push({ day: day, role: 'ministers', slotStr: `${slot.start}-${slot.end}` });
+            break;
+        }
+    }
+}
+
+/**
+ * Attempts incremental Day 4 advisor (and overflow minister) scheduling for a newly added player.
+ * @param {PlayerObject} player - Processed player object.
+ * @param {number} minDays - Minimum speedup days threshold.
+ * @param {Array<TimeRange>} slots - Time slots.
+ * @param {Array<{day: number, role: string, slotStr: string}>} assignmentsMade - Collector for made assignments.
+ * @returns {void}
+ */
+function tryAssignAddedPlayerAdvisor(player, minDays, slots, assignmentsMade) {
+    if (!(4 > schedulerData.currentDay && player[SOLDIER_TRAINING] >= minDays && !schedulerData.trainingAssignments[player.id])) return;
+    const advisorSlot = findFirstAvailableSlot(player, 4, 'advisors', slots);
+    if (advisorSlot) {
+        schedulerData.assignments[4].advisors.push(createPlayerAppointment(player, advisorSlot, Math.round(player[SOLDIER_TRAINING])));
+        schedulerData.trainingAssignments[player.id] = true;
+        assignmentsMade.push({ day: 4, role: 'advisors', slotStr: `${advisorSlot.start}-${advisorSlot.end}` });
+        return;
+    }
+    if (schedulerData.generateDay4Ministers && !schedulerData.researchAssignments[player.id]) {
+        const ministerSlot = findFirstAvailableSlot(player, 4, 'ministers', slots);
+        if (ministerSlot) {
+            schedulerData.assignments[4].ministers.push(createPlayerAppointment(player, ministerSlot, `${Math.round(player[CONSTRUCTION])} / ${Math.round(player[RESEARCH])}`));
+            schedulerData.researchAssignments[player.id] = true;
+            assignmentsMade.push({ day: 4, role: 'ministers', slotStr: `${ministerSlot.start}-${ministerSlot.end}` });
+        }
+    }
+}
+
+/**
+ * Adds a processed player to every qualified waiting list plus the spillover list.
+ * @param {PlayerObject} player - Processed player object.
+ * @param {number} minDays - Minimum speedup days threshold.
+ * @returns {void}
+ */
+function addPlayerToQualifiedWaitingLists(player, minDays) {
+    const waitingPlayer = createWaitingPlayerRecord(player);
+    if (player[CONSTRUCTION] >= minDays) {
+        schedulerData.waitingLists[schedulerData.constructionKingDay].push({ ...waitingPlayer });
+    }
+    if (player[RESEARCH] >= minDays) {
+        schedulerData.waitingLists[schedulerData.researchKingDay].push({ ...waitingPlayer });
+    }
+    if (player[SOLDIER_TRAINING] >= minDays) {
+        schedulerData.waitingLists[4].push({ ...waitingPlayer });
+    }
+    const spilloverDay = [1, 2, 5].find(day => day !== schedulerData.constructionKingDay && day !== schedulerData.researchKingDay);
+    schedulerData.waitingLists[spilloverDay].push({ ...waitingPlayer });
+}
+
+/**
+ * Schedules a newly added processed player incrementally and finalizes the action.
+ * @param {PlayerObject} player - Processed player object.
+ * @returns {void}
+ */
+function scheduleAddedPlayerIncrementally(player) {
     const minDays = schedulerData.minDays;
-
-    // @ts-ignore
-    if (newPlayer[CONSTRUCTION] + newPlayer[RESEARCH] >= minDays) {
-        schedulerData.constructionAssignments[playerId] = false;
-        schedulerData.researchAssignments[playerId] = false;
-    }
-    // @ts-ignore
-    if (newPlayer[SOLDIER_TRAINING] >= minDays) {
-        schedulerData.trainingAssignments[playerId] = false;
-    }
-
-    // 2. Filter Check
-    // @ts-ignore
-    const isMinisterQualified = (newPlayer[CONSTRUCTION] + newPlayer[RESEARCH]) >= minDays;
-    // @ts-ignore
-    const isAdvisorQualified = newPlayer[SOLDIER_TRAINING] >= minDays;
-    
-    if (!isMinisterQualified && !isAdvisorQualified) {
-        // @ts-ignore
-        schedulerData.filteredOut.push(newPlayer);
-        finishManagementAction("Player added but filtered out due to insufficient speedup days.");
-        return;
-    }
-
-    // 3. Schedule Logic (Incremental)
-    /** @type {Array<{day: number, role: string, slotStr: string}>} */
-    const assignmentsMade = [];
-
-    // Get construction/research king days once
     const constructDay = parseInt(document.getElementById('constructionKingDay').value) || 1;
     const researchDay = parseInt(document.getElementById('researchKingDay').value) || 2;
     const slots = generateTimeSlots();
-
-    // Attempt Construction buff
-    if (constructDay > schedulerData.currentDay && newPlayer[CONSTRUCTION] >= minDays && !schedulerData.constructionAssignments[playerId]) {
-        const taken = new Set(schedulerData.assignments[constructDay].ministers.map(a => a.start));
-        for (const slot of slots) {
-            // @ts-ignore
-            if (!taken.has(slot.start) && isSlotAvailable(newPlayer, slot.start, slot.end)) {
-                schedulerData.assignments[constructDay].ministers.push({
-                    start: slot.start,
-                    end: slot.end,
-                    // @ts-ignore
-                    alliance: newPlayer[ALLIANCE],
-                    // @ts-ignore
-                    player: newPlayer[PLAYER],
-                    // @ts-ignore
-                    speedups: `${Math.round(newPlayer[CONSTRUCTION])}`,
-                    // @ts-ignore
-                    truegold: newPlayer[TRUEGOLD_PIECES],
-                    // @ts-ignore
-                    temperedTrueGold: newPlayer[TEMPERED_TRUEGOLD] || 0,
-                    // @ts-ignore
-                    trueGoldDust: newPlayer[TRUEGOLD_DUST] || 0
-                });
-                schedulerData.constructionAssignments[playerId] = true;
-                assignmentsMade.push({ day: constructDay, role: 'ministers', slotStr: `${slot.start}-${slot.end}` });
-                break;
-            }
-        }
+    initializeAddedPlayerTracking(player, minDays);
+    const isMinisterQualified = (player[CONSTRUCTION] + player[RESEARCH]) >= minDays;
+    const isAdvisorQualified = player[SOLDIER_TRAINING] >= minDays;
+    if (!isMinisterQualified && !isAdvisorQualified) {
+        schedulerData.filteredOutPlayerIds.push(player.id);
+        finishManagementAction('Player added but filtered out due to insufficient speedup days.');
+        return;
     }
-    // Fallback to other days in 1,2,5
-    if (!schedulerData.constructionAssignments[playerId]) {
-        const fallbackDays = [1, 2, 5].filter(d => d !== constructDay && d > schedulerData.currentDay);
-        for (const day of fallbackDays) {
-            const takenFallback = new Set(schedulerData.assignments[day].ministers.map(a => a.start));
-            for (const slot of slots) {
-                // @ts-ignore
-                if (!takenFallback.has(slot.start) && isSlotAvailable(newPlayer, slot.start, slot.end)) {
-                    schedulerData.assignments[day].ministers.push({
-                        start: slot.start,
-                        end: slot.end,
-                        // @ts-ignore
-                        alliance: newPlayer[ALLIANCE],
-                        // @ts-ignore
-                        player: newPlayer[PLAYER],
-                        // @ts-ignore
-                        speedups: `${Math.round(newPlayer[CONSTRUCTION])}`,
-                        // @ts-ignore
-                        truegold: newPlayer[TRUEGOLD_PIECES],
-                        // @ts-ignore
-                        temperedTrueGold: newPlayer[TEMPERED_TRUEGOLD] || 0,
-                        // @ts-ignore
-                        trueGoldDust: newPlayer[TRUEGOLD_DUST] || 0
-                    });
-                    schedulerData.constructionAssignments[playerId] = true;
-                    assignmentsMade.push({ day: day, role: 'ministers', slotStr: `${slot.start}-${slot.end}` });
-                    break;
-                }
-            }
-            if (schedulerData.constructionAssignments[playerId]) break;
-        }
-    }
-
-    // Attempt Research buff
-    if (researchDay > schedulerData.currentDay && newPlayer[RESEARCH] >= minDays && !schedulerData.researchAssignments[playerId]) {
-        const taken = new Set(schedulerData.assignments[researchDay].ministers.map(a => a.start));
-        for (const slot of slots) {
-            // @ts-ignore
-            if (!taken.has(slot.start) && isSlotAvailable(newPlayer, slot.start, slot.end)) {
-                schedulerData.assignments[researchDay].ministers.push({
-                    start: slot.start,
-                    end: slot.end,
-                    // @ts-ignore
-                    alliance: newPlayer[ALLIANCE],
-                    // @ts-ignore
-                    player: newPlayer[PLAYER],
-                    // @ts-ignore
-                    speedups: `${Math.round(newPlayer[RESEARCH])}`,
-                    // @ts-ignore
-                    truegold: newPlayer[TRUEGOLD_PIECES],
-                    // @ts-ignore
-                    temperedTrueGold: newPlayer[TEMPERED_TRUEGOLD] || 0,
-                    // @ts-ignore
-                    trueGoldDust: newPlayer[TRUEGOLD_DUST] || 0
-                });
-                schedulerData.researchAssignments[playerId] = true;
-                assignmentsMade.push({ day: researchDay, role: 'ministers', slotStr: `${slot.start}-${slot.end}` });
-                break;
-            }
-        }
-        // Fallback to other days in 1,2,5
-        if (!schedulerData.researchAssignments[playerId]) {
-            const fallbackDays = [1, 2, 5].filter(d => d !== researchDay && d > schedulerData.currentDay);
-            for (const day of fallbackDays) {
-                const takenFallback = new Set(schedulerData.assignments[day].ministers.map(a => a.start));
-                for (const slot of slots) {
-                    // @ts-ignore
-                    if (!takenFallback.has(slot.start) && isSlotAvailable(newPlayer, slot.start, slot.end)) {
-                        schedulerData.assignments[day].ministers.push({
-                            start: slot.start,
-                            end: slot.end,
-                            // @ts-ignore
-                            alliance: newPlayer[ALLIANCE],
-                            // @ts-ignore
-                            player: newPlayer[PLAYER],
-                            // @ts-ignore
-                            speedups: `${Math.round(newPlayer[RESEARCH])}`,
-                            // @ts-ignore
-                            truegold: newPlayer[TRUEGOLD_PIECES],
-                            // @ts-ignore
-                            temperedTrueGold: newPlayer[TEMPERED_TRUEGOLD] || 0,
-                            // @ts-ignore
-                            trueGoldDust: newPlayer[TRUEGOLD_DUST] || 0
-                        });
-                        schedulerData.researchAssignments[playerId] = true;
-                        assignmentsMade.push({ day: day, role: 'ministers', slotStr: `${slot.start}-${slot.end}` });
-                        break;
-                    }
-                }
-                if (schedulerData.researchAssignments[playerId]) break;
-            }
-        }
-    }
-
-    // Attempt Advisor (Day 4)
-    if (4 > schedulerData.currentDay && newPlayer[SOLDIER_TRAINING] >= minDays && !schedulerData.trainingAssignments[playerId]) {
-        const day = 4;
-        const advisorSlots = generateTimeSlots();
-        const ministerSlots = generateTimeSlots(); // For overflow
-        const takenAdvisor = new Set(schedulerData.assignments[day].advisors.map(a => a.start));
-        const takenMinister = new Set(schedulerData.assignments[day].ministers.map(a => a.start));
-        let assigned = false;
-
-        // Try standard Advisor slot
-        for (const slot of advisorSlots) {
-              // @ts-ignore
-              if (!takenAdvisor.has(slot.start) && isSlotAvailable(newPlayer, slot.start, slot.end)) {
-                schedulerData.assignments[day].advisors.push({
-                    start: slot.start,
-                    end: slot.end,
-                    // @ts-ignore
-                    alliance: newPlayer[ALLIANCE],
-                    // @ts-ignore
-                    player: newPlayer[PLAYER],
-                    // @ts-ignore
-                    speedups: Math.round(newPlayer[SOLDIER_TRAINING]),
-                    // @ts-ignore
-                    truegold: newPlayer[TRUEGOLD_PIECES],
-                    // @ts-ignore
-                    temperedTrueGold: newPlayer[TEMPERED_TRUEGOLD] || 0,
-                    // @ts-ignore
-                    trueGoldDust: newPlayer[TRUEGOLD_DUST] || 0
-                });
-                schedulerData.trainingAssignments[playerId] = true;
-                assignmentsMade.push({ day: day, role: 'advisors', slotStr: `${slot.start}-${slot.end}` });
-                assigned = true;
-                break;
-              }
-        }
-
-        // Overflow to Chief Minister if enabled, needed, and not already assigned to research
-        if (!assigned && schedulerData.generateDay4Ministers && !schedulerData.researchAssignments[playerId]) {
-              for (const slot of ministerSlots) {
-                  // @ts-ignore
-                  if (!takenMinister.has(slot.start) && isSlotAvailable(newPlayer, slot.start, slot.end)) {
-                    schedulerData.assignments[day].ministers.push({
-                        start: slot.start,
-                        end: slot.end,
-                        // @ts-ignore
-                        alliance: newPlayer[ALLIANCE],
-                        // @ts-ignore
-                        player: newPlayer[PLAYER],
-                        // @ts-ignore
-                        speedups: `${Math.round(newPlayer[CONSTRUCTION])} / ${Math.round(newPlayer[RESEARCH])}`,
-                        // @ts-ignore
-                        truegold: newPlayer[TRUEGOLD_PIECES],
-                        // @ts-ignore
-                        temperedTrueGold: newPlayer[TEMPERED_TRUEGOLD] || 0,
-                        // @ts-ignore
-                        trueGoldDust: newPlayer[TRUEGOLD_DUST] || 0
-                    });
-                      schedulerData.researchAssignments[playerId] = true; // Sets research assignment only
-                      assignmentsMade.push({ day: 4, role: 'ministers', slotStr: `${slot.start}-${slot.end}` });
-                      assigned = true;
-                      break;
-                  }
-              }
-        }
-    }
-    
-    // 4. Finalize
+    /** @type {Array<{day: number, role: string, slotStr: string}>} */
+    const assignmentsMade = [];
+    tryAssignAddedPlayerConstruction(player, minDays, constructDay, slots, assignmentsMade);
+    tryAssignAddedPlayerResearch(player, minDays, researchDay, slots, assignmentsMade);
+    tryAssignAddedPlayerAdvisor(player, minDays, slots, assignmentsMade);
     if (assignmentsMade.length === 0) {
-        const waitingPlayer = {
-            // @ts-ignore
-            alliance: newPlayer[ALLIANCE],
-            // @ts-ignore
-            player: newPlayer[PLAYER],
-            speedups: {
-                // @ts-ignore
-                soldier: Math.round(newPlayer[SOLDIER_TRAINING]),
-                // @ts-ignore
-                construction: Math.round(newPlayer[CONSTRUCTION]),
-                // @ts-ignore
-                research: Math.round(newPlayer[RESEARCH])
-            },
-            // @ts-ignore
-            truegold: Math.round(newPlayer[TRUEGOLD_PIECES]),
-            // @ts-ignore
-            temperedTrueGold: Math.round(newPlayer[TEMPERED_TRUEGOLD]) || 0,
-            // @ts-ignore
-            trueGoldDust: Math.round(newPlayer[TRUEGOLD_DUST]) || 0,
-            // @ts-ignore
-            timeSlots: newPlayer.availableTimeRanges.map(r => `${r.start}-${r.end}`).join(', ') || 'No available ranges'
-        };
-        // Add to all waiting lists for which the player qualifies
-        // @ts-ignore
-        if (newPlayer[CONSTRUCTION] >= minDays) {
-            schedulerData.waitingLists[schedulerData.constructionKingDay].push({ ...waitingPlayer });
-        }
-        // @ts-ignore
-        if (newPlayer[RESEARCH] >= minDays) {
-            schedulerData.waitingLists[schedulerData.researchKingDay].push({ ...waitingPlayer });
-        }
-        // @ts-ignore
-        if (newPlayer[SOLDIER_TRAINING] >= minDays) {
-            schedulerData.waitingLists[4].push({ ...waitingPlayer });
-        }
-        // Always add to spillover day waiting list
-        const spilloverDay = [1, 2, 5].find(d => d !== schedulerData.constructionKingDay && d !== schedulerData.researchKingDay);
-        schedulerData.waitingLists[spilloverDay].push({ ...waitingPlayer });
-        finishManagementAction("Player added to Waiting Lists (no slots found).");
-    } else {
-        const assignmentStrings = assignmentsMade.map(assignment => {
-            const roleName = assignment.role === 'ministers' ? 'Chief Minister' : 'Noble Advisor';
-            return `Day ${assignment.day} ${roleName} (${assignment.slotStr})`;
-        });
-        finishManagementAction(`Player added. Assigned: ${assignmentStrings.join(', ')}.`);
+        addPlayerToQualifiedWaitingLists(player, minDays);
+        finishManagementAction('Player added to Waiting Lists (no slots found).');
+        return;
     }
+    const assignmentStrings = assignmentsMade.map(assignment => {
+        const roleName = assignment.role === 'ministers' ? 'Chief Minister' : 'Noble Advisor';
+        return `Day ${assignment.day} ${roleName} (${assignment.slotStr})`;
+    });
+    finishManagementAction(`Player added. Assigned: ${assignmentStrings.join(', ')}.`);
+}
+
+/**
+ * Handles the "Add Player" form submission.
+ * Parses input, filters, and attempts to find slots.
+ * Updates UI and notifies the user.
+ * @returns {void}
+ */
+function submitAddPlayer() {
+    const { formData, rawFields } = readPlayerFormFields();
+    const selection = validatePlayerFormInput(formData, rawFields);
+    if (!selection) return;
+    if (selection.allianceId && findDuplicatePlayer(selection.allianceId, rawFields[PLAYER], null)) {
+        if (!confirmDuplicatePlayerName(selection.allianceId, rawFields[PLAYER], null)) return;
+    }
+    const allianceId = selection.allianceId || createAllianceRecord(selection.allianceName);
+    const playerRecord = createPlayerRecord(rawFields, allianceId);
+    insertPlayerRecord(playerRecord);
+    refreshProcessedPlayers();
+    const processedPlayer = getProcessedPlayerById(playerRecord.id);
+    scheduleAddedPlayerIncrementally(processedPlayer);
 }
 
 /**
  * Common finish steps for management actions: save, render, notify, close modals.
  * @param {string} message - Notification message.
+ * @returns {Promise<void>}
  */
-    async function finishManagementAction(message) {
+async function finishManagementAction(message) {
     // Sort assignments before rendering
     [1, 2, 3, 4, 5].forEach(day => {
         schedulerData.assignments[day].ministers.sort((a, b) => timeToMinutes(a.start) - timeToMinutes(b.start));
@@ -2103,7 +3180,7 @@ function submitAddPlayer() {
     });
 
     try {
-        await saveSchedulerData(schedulerData);
+        await saveCurrentSchedulerData();
     } catch (e) {
         console.error("Save failed", e);
         addError("Failed to save scheduler data. Please check browser storage permissions.");
@@ -2117,31 +3194,26 @@ function submitAddPlayer() {
     bootstrap.Modal.getInstance(document.getElementById('assignmentModal'))?.hide();
     // @ts-ignore
     bootstrap.Modal.getInstance(document.getElementById('removeUserModal'))?.hide();
+    // @ts-ignore
+    bootstrap.Modal.getInstance(document.getElementById('renameEntityModal'))?.hide();
     
-    // Show notification
-    const alert = document.getElementById('assignmentNotification');
-    alert.className = 'alert alert-success alert-dismissible fade show';
-    document.getElementById('assignmentNotificationText').textContent = message;
-    alert.style.display = 'block';
+    showManagementNotification(message, 'alert alert-success alert-dismissible fade show');
 }
 
 /**
  * Opens the edit player modal pre-populated with player data.
- * @param {string} alliance - Player's alliance.
- * @param {string} player - Player's name.
+ * @param {string} playerId - Player ID.
+ * @returns {void}
  */
-function openEditPlayerModal(alliance, player) {
-    const playerKey = `${player}-${alliance}`;
-    const rawPlayer = schedulerData.rawPlayers.find(p => `${p[PLAYER]}-${p[ALLIANCE]}` === playerKey);
-
+function openEditPlayerModal(playerId) {
+    const rawPlayer = getPlayerRecord(playerId);
     if (!rawPlayer) {
-        console.error('Player not found in rawPlayers:', playerKey);
+        console.error('Player not found:', playerId);
         return;
     }
 
     const modal = document.getElementById('addPlayerModal');
-    modal.setAttribute('data-edit-alliance', alliance);
-    modal.setAttribute('data-edit-player', player);
+    modal.setAttribute('data-edit-player-id', playerId);
 
     document.querySelector('#addPlayerModal .modal-title').textContent = 'Edit Player';
     const submitBtn = document.querySelector('#addPlayerModal .btn-primary');
@@ -2150,14 +3222,10 @@ function openEditPlayerModal(alliance, player) {
 
     const form = document.getElementById('addPlayerForm');
     form.reset();
-
-    form.alliance.value = rawPlayer[ALLIANCE];
+    populateAllianceSelect(rawPlayer.allianceId);
     form.player.value = rawPlayer[PLAYER];
     form.generalSpeedups.value = rawPlayer[GENERAL_SPEEDUPS];
-    console.log("Raw player soldierTraining value:", rawPlayer[SOLDIER_TRAINING]);
-    console.log("Form soldierTraining before assignment:", form.soldierTraining.value);
     form.soldierTraining.value = rawPlayer[SOLDIER_TRAINING];
-    console.log("Form soldierTraining after assignment:", form.soldierTraining.value);
     form.construction.value = rawPlayer[CONSTRUCTION];
     form.research.value = rawPlayer[RESEARCH];
     form.truegoldPieces.value = rawPlayer[TRUEGOLD_PIECES];
@@ -2168,7 +3236,7 @@ function openEditPlayerModal(alliance, player) {
     form.allTimes.value = rawPlayer[ALL_TIMES] || '';
 
     const usedFor = rawPlayer[GENERAL_USED_FOR] || '';
-    const categories = usedFor.split(',').map(s => s.trim());
+    const categories = usedFor.split(',').map(category => category.trim());
     form.useSoldierTraining.checked = categories.includes('Soldier Training');
     form.useConstruction.checked = categories.includes('Construction');
     form.useResearch.checked = categories.includes('Research');
@@ -2179,100 +3247,41 @@ function openEditPlayerModal(alliance, player) {
 /**
  * Handles the "Edit Player" form submission.
  * Updates player data without triggering rescheduling.
+ * @returns {void}
  */
 function submitEditPlayer() {
     const modal = document.getElementById('addPlayerModal');
-    const originalAlliance = modal.getAttribute('data-edit-alliance');
-    const originalPlayer = modal.getAttribute('data-edit-player');
-    const originalKey = `${originalPlayer}-${originalAlliance}`;
-
-    const form = document.getElementById('addPlayerForm');
-    const formData = new FormData(form);
-
-    const checkedCategories = [];
-    if (formData.get('useSoldierTraining')) checkedCategories.push('Soldier Training');
-    if (formData.get('useConstruction')) checkedCategories.push('Construction');
-    if (formData.get('useResearch')) checkedCategories.push('Research');
-
-    const updatedPlayer = {
-        [ALLIANCE]: formData.get('alliance'),
-        [PLAYER]: formData.get('player'),
-        [GENERAL_SPEEDUPS]: parseFloat(formData.get('generalSpeedups').toString()) || 0,
-        [GENERAL_USED_FOR]: checkedCategories.join(', '),
-        [SOLDIER_TRAINING]: parseFloat(formData.get('soldierTraining').toString()) || 0,
-        [CONSTRUCTION]: parseFloat(formData.get('construction').toString()) || 0,
-        [RESEARCH]: parseFloat(formData.get('research').toString()) || 0,
-        [TRUEGOLD_PIECES]: parseFloat(formData.get('truegoldPieces').toString()) || 0,
-        [TEMPERED_TRUEGOLD]: parseFloat(formData.get('temperedTrueGold').toString()) || 0,
-        [TRUEGOLD_DUST]: parseFloat(formData.get('trueGoldDust').toString()) || 0,
-        [TIME_SLOT_START_UTC]: normalizeTime(formData.get('timeSlotStartUtc').toString()) || '00:00',
-        [TIME_SLOT_END_UTC]: normalizeTime(formData.get('timeSlotEndUtc').toString()) || '23:59',
-        [ALL_TIMES]: formData.get('allTimes')
-    };
-
-    updatedPlayer.availableTimeRanges = parseTimeRanges(updatedPlayer[ALL_TIMES]);
-    const overallRanges = parseTimeRanges(`${updatedPlayer[TIME_SLOT_START_UTC]}-${updatedPlayer[TIME_SLOT_END_UTC]}`);
-    updatedPlayer.availableTimeRanges = mergeAdjacentRanges(unionTimeRanges(overallRanges.concat(updatedPlayer.availableTimeRanges)));
-
-    // Validate time ranges
-    if (updatedPlayer.availableTimeRanges.length === 0) {
-        const alliance = formData.get('alliance') || 'Unknown';
-        const playerName = formData.get('player') || 'Unknown';
-        document.getElementById('assignmentNotificationText').textContent = 
-            `No valid time formats found for player ${playerName} (${alliance}).`;
-        const alert = document.getElementById('assignmentNotification');
-        alert.className = 'alert alert-danger alert-dismissible fade show';
-        alert.style.display = 'block';
-        return;
+    const playerId = modal.getAttribute('data-edit-player-id');
+    if (!getPlayerRecord(playerId)) return;
+    const { formData, rawFields } = readPlayerFormFields();
+    const selection = validatePlayerFormInput(formData, rawFields);
+    if (!selection) return;
+    if (selection.allianceId && findDuplicatePlayer(selection.allianceId, rawFields[PLAYER], playerId)) {
+        if (!confirmDuplicatePlayerName(selection.allianceId, rawFields[PLAYER], playerId)) return;
     }
-
-    allocateGeneralSpeedups(updatedPlayer);
-
-    const rawIndex = schedulerData.rawPlayers.findIndex(p => `${p[PLAYER]}-${p[ALLIANCE]}` === originalKey);
-    if (rawIndex !== -1) {
-        schedulerData.rawPlayers[rawIndex] = updatedPlayer;
-    }
-
-    const processedIndex = schedulerData.processedPlayers.findIndex(p => `${p[PLAYER]}-${p[ALLIANCE]}` === originalKey);
-    if (processedIndex !== -1) {
-        schedulerData.processedPlayers[processedIndex] = updatedPlayer;
-    }
-
-    async function finishEdit() {
-        try {
-            await saveSchedulerData(schedulerData);
-        } catch (e) {
-            console.error("Save failed", e);
-            addError("Failed to save scheduler data. Please check browser storage permissions.");
-        }
-        renderUI(schedulerData);
-
-        bootstrap.Modal.getInstance(document.getElementById('addPlayerModal'))?.hide();
-
-        const alert = document.getElementById('assignmentNotification');
-        document.getElementById('assignmentNotificationText').textContent = 'Player saved successfully.';
-        alert.style.display = 'block';
-    }
-
-    finishEdit();
+    const allianceId = selection.allianceId || createAllianceRecord(selection.allianceName);
+    updatePlayerRecord(playerId, rawFields, allianceId);
+    refreshProcessedPlayers();
+    finishManagementAction('Player saved successfully.');
 }
 
 /**
  * Removes a user entirely from the system.
+ * @returns {void}
  */
 function openRemoveUserModal() {
     const select = document.getElementById('removeUserSelect');
     select.innerHTML = '';
     
     // Populate with all players sorted
-    const allPlayers = [...schedulerData.processedPlayers].sort((a, b) => 
-        (a.alliance + a.player).localeCompare(b.alliance + b.player)
+    const allPlayers = getAllPlayers().sort((a, b) => 
+        `${getAllianceName(a.allianceId)}${a[PLAYER]}`.localeCompare(`${getAllianceName(b.allianceId)}${b[PLAYER]}`)
     );
     
-    allPlayers.forEach(p => {
+    allPlayers.forEach(player => {
         const option = document.createElement('option');
-        option.value = `${p.player}-${p.alliance}`;
-        option.textContent = `[${p.alliance}]${p.player}`;
+        option.value = player.id;
+        option.textContent = getPlayerDisplayName(player.id);
         select.appendChild(option);
     });
     
@@ -2280,53 +3289,49 @@ function openRemoveUserModal() {
     new bootstrap.Modal(document.getElementById('removeUserModal')).show();
 }
 
+/**
+ * Removes the selected player and all references to them.
+ * @returns {void}
+ */
 function submitRemoveUser() {
     const select = document.getElementById('removeUserSelect');
     // @ts-ignore
     const idToRemove = select.value;
     if (!idToRemove) return;
-    
-    // 1. Remove from player lists
-    schedulerData.rawPlayers = schedulerData.rawPlayers.filter(p => `${p.player}-${p.alliance}` !== idToRemove);
-    schedulerData.processedPlayers = schedulerData.processedPlayers.filter(p => `${p.player}-${p.alliance}` !== idToRemove);
-    schedulerData.filteredOut = schedulerData.filteredOut.filter(p => `${p.player}-${p.alliance}` !== idToRemove);
-    
-    // Remove from all daily waiting lists
-    Object.keys(schedulerData.waitingLists).forEach(day => {
-        schedulerData.waitingLists[day] = schedulerData.waitingLists[day].filter(p => `${p.player}-${p.alliance}` !== idToRemove);
-    });
-    
-    // 2. Remove from assignments
-    [1, 2, 3, 4, 5].forEach(day => {
-        schedulerData.assignments[day].ministers = schedulerData.assignments[day].ministers.filter(a => `${a.player}-${a.alliance}` !== idToRemove);
-        schedulerData.assignments[day].advisors = schedulerData.assignments[day].advisors.filter(a => `${a.player}-${a.alliance}` !== idToRemove);
-    });
-    
-    // 3. Remove from assignment tracking
-    delete schedulerData.constructionAssignments[idToRemove];
-    delete schedulerData.researchAssignments[idToRemove];
-    delete schedulerData.trainingAssignments[idToRemove];
-    
-    finishManagementAction("User removed successfully.");
+    if (deletePlayerRecord(idToRemove)) {
+        refreshProcessedPlayers();
+        finishManagementAction("User removed successfully.");
+    }
 }
 
 // --- Assignment/Reassignment Logic ---
 
-let currentReassignTarget = null; // { day, role, existingSlotStart, existingSlotEnd, player, alliance } OR null (new assignment)
+/**
+ * @typedef {Object} ReassignTarget
+ * @property {string|null} playerId - Selected player ID, or null.
+ * @property {number} [day] - Target day when reassigning.
+ * @property {string} [role] - Target role when reassigning.
+ * @property {string} [existingSlotStart] - Existing slot start time.
+ * @property {string} [existingSlotEnd] - Existing slot end time.
+ */
+
+/** @type {ReassignTarget|null} */
+let currentReassignTarget = null;
 
 /**
  * Opens the assignment modal.
- * @param {string|null} alliance
- * @param {string|null} player
+ * @param {string|null} playerId - Player ID, or null when picking a player.
  * @param {Object} [existing] - If reassigning, details of the current slot.
  *                             May include slotStart/slotEnd for empty slot assignment.
+ * @returns {void}
  */
-function openAssignmentModal(alliance, player, existing = null) {
-    currentReassignTarget = existing ? { ...existing, alliance, player } : { alliance, player };
+function openAssignmentModal(playerId = null, existing = null) {
+    currentReassignTarget = existing ? { ...existing, playerId } : { playerId };
 
     let title;
-    if (alliance && player) {
-        title = existing && existing.existingSlotStart ? `Reassign [${alliance}]${player}` : `Assign [${alliance}]${player}`;
+    if (playerId) {
+        const displayName = getPlayerDisplayName(playerId);
+        title = existing && existing.existingSlotStart ? `Reassign ${displayName}` : `Assign ${displayName}`;
     } else if (existing && existing.slotStart) {
         title = `Assign to ${existing.slotStart}–${existing.slotEnd}`;
     } else {
@@ -2345,9 +3350,8 @@ function openAssignmentModal(alliance, player, existing = null) {
     // Show player dropdown if no player pre-selected, otherwise show slots
     const playerSelectContainer = document.getElementById('playerSelectContainer');
     const slotsSection = document.getElementById('slotsSection');
-    const playerSelect = document.getElementById('assignPlayerSelect');
 
-    if (alliance && player) {
+    if (playerId) {
         // Player is pre-selected (reassign), hide player dropdown
         playerSelectContainer.style.display = 'none';
         slotsSection.style.display = 'block';
@@ -2365,6 +3369,7 @@ function openAssignmentModal(alliance, player, existing = null) {
 
 /**
  * Populates the player dropdown with eligible players.
+ * @returns {void}
  */
 function populatePlayerSelect() {
     const playerSelect = document.getElementById('assignPlayerSelect');
@@ -2387,7 +3392,7 @@ function populatePlayerSelect() {
 
     // Sort by alliance, then by player name (case-insensitive, locale-aware)
     qualifiedPlayers.sort((a, b) => {
-        const allianceCompare = (a?.[ALLIANCE] ?? '').localeCompare(b?.[ALLIANCE] ?? '', undefined, { sensitivity: 'base' });
+        const allianceCompare = getAllianceName(a.allianceId).localeCompare(getAllianceName(b.allianceId), undefined, { sensitivity: 'base' });
         if (allianceCompare !== 0) return allianceCompare;
         return (a?.[PLAYER] ?? '').localeCompare(b?.[PLAYER] ?? '', undefined, { sensitivity: 'base' });
     });
@@ -2395,28 +3400,26 @@ function populatePlayerSelect() {
     // Populate dropdown
     qualifiedPlayers.forEach(p => {
         const option = document.createElement('option');
-        option.value = `${p?.[ALLIANCE] ?? ''}|${p?.[PLAYER] ?? ''}`;
-        option.textContent = `[${p?.[ALLIANCE] ?? ''}]${p?.[PLAYER] ?? ''}`;
+        option.value = p.id;
+        option.textContent = getPlayerDisplayName(p.id);
         playerSelect.appendChild(option);
     });
 }
 
 /**
  * Called when a player is selected from the dropdown for assignment.
+ * @returns {void}
  */
 function onPlayerSelectedForAssignment() {
     const playerSelect = document.getElementById('assignPlayerSelect');
     const value = playerSelect.value;
 
     if (value) {
-        const [alliance, player] = value.split('|');
-        currentReassignTarget.alliance = alliance;
-        currentReassignTarget.player = player;
+        currentReassignTarget.playerId = value;
         document.getElementById('slotsSection').style.display = 'block';
         updateAssignmentSlots();
     } else {
-        currentReassignTarget.alliance = null;
-        currentReassignTarget.player = null;
+        currentReassignTarget.playerId = null;
         document.getElementById('slotsSection').style.display = 'none';
     }
 }
@@ -2442,7 +3445,7 @@ function openMessagesModal(day, role) {
     }
 
     // Build list of "[Alliance]Player" strings
-    const lines = assignments.map(app => `${app.start} [${app.alliance}]${app.player}`);
+    const lines = assignments.map(formatAppointmentLine);
 
     // Group into blocks <500 chars and max 10 lines
     const blocks = [];
@@ -2547,12 +3550,7 @@ function updateAssignmentSlots() {
     container.innerHTML = '';
 
     // Get target player object
-    const targetId = currentReassignTarget.player && currentReassignTarget.alliance
-        ? currentReassignTarget.player + '-' + currentReassignTarget.alliance
-        : null;
-    const playerObj = targetId
-        ? schedulerData.processedPlayers.find(p => `${p.player}-${p.alliance}` === targetId)
-        : null;
+    const playerObj = getProcessedPlayerById(currentReassignTarget.playerId);
 
     if (!playerObj) {
         container.innerHTML = '<div class="p-3 text-muted">Select a player to see available slots.</div>';
@@ -2620,16 +3618,16 @@ function updateAssignmentSlots() {
  * Executes the assignment selected from the modal.
  */
 function performAssignment(day, role, start, end) {
-    const { alliance, player } = currentReassignTarget;
-    const targetId = `${player}-${alliance}`;
-    const playerObj = schedulerData.processedPlayers.find(p => `${p.player}-${p.alliance}` === targetId);
+    const playerId = currentReassignTarget.playerId;
+    const playerObj = getProcessedPlayerById(playerId);
+    if (!playerObj) return;
 
     // 1. Remove any existing assignment for this player on this day (both roles)
     schedulerData.assignments[day].ministers = schedulerData.assignments[day].ministers.filter(
-        a => !(a.alliance === alliance && a.player === player)
+        appointment => appointment.playerId !== playerId
     );
     schedulerData.assignments[day].advisors = schedulerData.assignments[day].advisors.filter(
-        a => !(a.alliance === alliance && a.player === player)
+        appointment => appointment.playerId !== playerId
     );
 
     // 2. If Reassigning within same day, remove old assignment from its old slot
@@ -2638,16 +3636,16 @@ function performAssignment(day, role, start, end) {
         const oldRole = currentReassignTarget.role;
         if (oldDay !== day || oldRole !== role) {
             schedulerData.assignments[oldDay][oldRole] = schedulerData.assignments[oldDay][oldRole].filter(
-                a => !(a.start === currentReassignTarget.existingSlotStart && a.alliance === alliance && a.player === player)
+                appointment => !(appointment.start === currentReassignTarget.existingSlotStart && appointment.playerId === playerId)
             );
         }
     } 
     // If Assigning from list, remove from waiting lists/filtered
     else {
         Object.keys(schedulerData.waitingLists).forEach(dayKey => {
-            schedulerData.waitingLists[dayKey] = schedulerData.waitingLists[dayKey].filter(p => !(`${p.player}-${p.alliance}` === targetId));
+            schedulerData.waitingLists[dayKey] = schedulerData.waitingLists[dayKey].filter(waitingPlayer => waitingPlayer.playerId !== playerId);
         });
-        schedulerData.filteredOut = schedulerData.filteredOut.filter(p => !(`${p.player}-${p.alliance}` === targetId));
+        schedulerData.filteredOutPlayerIds = schedulerData.filteredOutPlayerIds.filter(id => id !== playerId);
     }
 
     // 3. Add new assignment - speedups based on day type, not role
@@ -2666,8 +3664,7 @@ function performAssignment(day, role, start, end) {
     const newAssignment = {
         start: start,
         end: end,
-        alliance: alliance,
-        player: player,
+        playerId: playerId,
         speedups: speedupsDisplay,
         truegold: playerObj[TRUEGOLD_PIECES],
         temperedTrueGold: playerObj[TEMPERED_TRUEGOLD] || 0,
@@ -2676,6 +3673,7 @@ function performAssignment(day, role, start, end) {
     schedulerData.assignments[day][role].push(newAssignment);
     
     // 4. Update Tracking
+    const targetId = playerId;
     const constructDay = schedulerData.constructionKingDay;
     const researchDay = schedulerData.researchKingDay;
 
@@ -2705,7 +3703,7 @@ function performAssignment(day, role, start, end) {
         }
     }
 
-    finishManagementAction(`Assigned [${alliance}]${player} to Day ${day} ${role === 'ministers' ? 'Chief Minister' : 'Noble Advisor'} (${start}-${end}).`);
+    finishManagementAction(`Assigned ${getPlayerDisplayName(playerId)} to Day ${day} ${role === 'ministers' ? 'Chief Minister' : 'Noble Advisor'} (${start}-${end}).`);
 }
 
 /**
@@ -2732,6 +3730,7 @@ function openSlotAssignModal(day, role, slotStart, slotEnd) {
     const roleLabel = role === 'ministers' ? 'Chief Minister' : 'Noble Advisor';
     const title = `Assign to Day ${day} (${roleLabel}) - ${slotStart}–${slotEnd}`;
     document.getElementById('slotAssignModalTitle').textContent = title;
+    document.getElementById('slotAssignFilterInput').value = '';
     
     populateSlotAssignPlayerList();
     
@@ -2740,7 +3739,73 @@ function openSlotAssignModal(day, role, slotStart, slotEnd) {
 }
 
 /**
+ * Gets lowercase search text for a player in the slot assignment filter.
+ * @param {PlayerObject} player - Processed player object.
+ * @returns {string} Lowercase searchable alliance and player names.
+ */
+function getSlotAssignPlayerSearchText(player) {
+    return `${getAllianceName(player.allianceId)} ${player[PLAYER]}`.toLowerCase();
+}
+
+/**
+ * Checks whether a player meets the minimum-days qualification for a slot assignment.
+ * @param {PlayerObject} player - Processed player object.
+ * @param {number} day - Target day number.
+ * @param {string} role - Target role ('ministers' or 'advisors').
+ * @returns {boolean} True if qualified.
+ */
+function isSlotAssignPlayerQualified(player, day, role) {
+    if (role === 'ministers') {
+        if ((player?.[CONSTRUCTION] ?? 0) + (player?.[RESEARCH] ?? 0) >= schedulerData.minDays) return true;
+        return day === 4 && (player?.[SOLDIER_TRAINING] ?? 0) >= schedulerData.minDays;
+    }
+    return (player?.[SOLDIER_TRAINING] ?? 0) >= schedulerData.minDays;
+}
+
+/**
+ * Checks whether a player's available time ranges cover the target slot.
+ * @param {PlayerObject} player - Processed player object.
+ * @param {string} slotStart - Slot start time.
+ * @param {string} slotEnd - Slot end time.
+ * @returns {boolean} True if available.
+ */
+function isSlotAssignPlayerAvailable(player, slotStart, slotEnd) {
+    if (!player.availableTimeRanges || player.availableTimeRanges.length === 0) return false;
+    const slotStartMinutes = timeToMinutes(slotStart);
+    const slotEndMinutes = timeToMinutes(slotEnd);
+    return player.availableTimeRanges.some(range => {
+        const rangeStart = timeToMinutes(range.start);
+        const rangeEnd = timeToMinutes(range.end);
+        return slotStartMinutes >= rangeStart && slotEndMinutes <= rangeEnd;
+    });
+}
+
+/**
+ * Checks whether a player is already assigned on the target day.
+ * @param {string} playerId - Player ID.
+ * @param {number} day - Target day number.
+ * @returns {boolean} True if already assigned as minister or advisor that day.
+ */
+function isSlotAssignPlayerAssigned(playerId, day) {
+    return schedulerData.assignments[day].ministers.some(appointment => appointment.playerId === playerId) ||
+        schedulerData.assignments[day].advisors.some(appointment => appointment.playerId === playerId);
+}
+
+/**
+ * Clears the slot assignment player filter and refreshes the list.
+ * @returns {void}
+ */
+function clearSlotAssignFilter() {
+    const filterInput = document.getElementById('slotAssignFilterInput');
+    if (!filterInput) return;
+    filterInput.value = '';
+    populateSlotAssignPlayerList();
+    filterInput.focus();
+}
+
+/**
  * Populates the player list in the slot assignment modal based on current filters.
+ * @returns {void}
  */
 function populateSlotAssignPlayerList() {
     if (!currentSlotAssignTarget) return;
@@ -2749,48 +3814,22 @@ function populateSlotAssignPlayerList() {
     const container = document.getElementById('slotAssignPlayerList');
     const availableOnly = document.getElementById('slotAssignAvailableOnly').checked;
     const excludeAssigned = document.getElementById('slotAssignExcludeAssigned').checked;
+    const filterInput = document.getElementById('slotAssignFilterInput');
+    const filterText = (filterInput ? filterInput.value : '').trim().toLowerCase();
     
     container.innerHTML = '';
     
-    const qualifiedPlayers = schedulerData.processedPlayers.filter(p => {
-        let qualified = false;
-        if (role === 'ministers') {
-            if ((p?.[CONSTRUCTION] ?? 0) + (p?.[RESEARCH] ?? 0) >= schedulerData.minDays) qualified = true;
-            if (day === 4 && (p?.[SOLDIER_TRAINING] ?? 0) >= schedulerData.minDays) qualified = true;
-        } else {
-            if ((p?.[SOLDIER_TRAINING] ?? 0) >= schedulerData.minDays) qualified = true;
-        }
-        if (!qualified) return false;
-        
-        // Check availability
-        if (availableOnly) {
-            const slotStartMinutes = timeToMinutes(slotStart);
-            const slotEndMinutes = timeToMinutes(slotEnd);
-            if (p.availableTimeRanges && p.availableTimeRanges.length > 0) {
-                const available = p.availableTimeRanges.some(range => {
-                    const rangeStart = timeToMinutes(range.start);
-                    const rangeEnd = timeToMinutes(range.end);
-                    return slotStartMinutes >= rangeStart && slotEndMinutes <= rangeEnd;
-                });
-                if (!available) return false;
-            } else {
-                return false;
-            }
-        }
-        
-        // Check if already assigned this day
-        if (excludeAssigned) {
-            const assigned = schedulerData.assignments[day].ministers.some(a => a.alliance === p[ALLIANCE] && a.player === p[PLAYER]) ||
-                           schedulerData.assignments[day].advisors.some(a => a.alliance === p[ALLIANCE] && a.player === p[PLAYER]);
-            if (assigned) return false;
-        }
-        
+    const qualifiedPlayers = schedulerData.processedPlayers.filter(player => {
+        if (!isSlotAssignPlayerQualified(player, day, role)) return false;
+        if (availableOnly && !isSlotAssignPlayerAvailable(player, slotStart, slotEnd)) return false;
+        if (excludeAssigned && isSlotAssignPlayerAssigned(player.id, day)) return false;
+        if (filterText && !getSlotAssignPlayerSearchText(player).includes(filterText)) return false;
         return true;
     });
     
     // Sort by alliance, then by player name (case-insensitive, locale-aware)
     qualifiedPlayers.sort((a, b) => {
-        const allianceCompare = (a?.[ALLIANCE] ?? '').localeCompare(b?.[ALLIANCE] ?? '', undefined, { sensitivity: 'base' });
+        const allianceCompare = getAllianceName(a.allianceId).localeCompare(getAllianceName(b.allianceId), undefined, { sensitivity: 'base' });
         if (allianceCompare !== 0) return allianceCompare;
         return (a?.[PLAYER] ?? '').localeCompare(b?.[PLAYER] ?? '', undefined, { sensitivity: 'base' });
     });
@@ -2803,32 +3842,31 @@ function populateSlotAssignPlayerList() {
     qualifiedPlayers.forEach(p => {
         const item = document.createElement('button');
         item.className = 'list-group-item list-group-item-action';
-        item.textContent = `[${p[ALLIANCE]}]${p[PLAYER]} - ${formatPlayerSpeedups(p)}`;
-        item.onclick = () => performSlotAssign(p[ALLIANCE], p[PLAYER]);
+        item.textContent = `${getPlayerDisplayName(p.id)} - ${formatPlayerSpeedups(p)}`;
+        item.onclick = () => performSlotAssign(p.id);
         container.appendChild(item);
     });
 }
 
 /**
  * Performs the slot assignment - assigns the player directly to the slot.
- * @param {string} alliance - Player's alliance.
- * @param {string} player - Player's name.
+ * @param {string} playerId - Player ID.
+ * @returns {void}
  */
-function performSlotAssign(alliance, player) {
+function performSlotAssign(playerId) {
     if (!currentSlotAssignTarget) return;
     
     const { day, role, slotStart, slotEnd } = currentSlotAssignTarget;
-    const targetId = `${player}-${alliance}`;
-    const playerObj = schedulerData.processedPlayers.find(p => `${p.player}-${p.alliance}` === targetId);
+    const playerObj = getProcessedPlayerById(playerId);
     
     if (!playerObj) return;
     
     // Remove any existing assignment for this player on this day (both roles)
     schedulerData.assignments[day].ministers = schedulerData.assignments[day].ministers.filter(
-        a => !(a.alliance === alliance && a.player === player)
+        appointment => appointment.playerId !== playerId
     );
     schedulerData.assignments[day].advisors = schedulerData.assignments[day].advisors.filter(
-        a => !(a.alliance === alliance && a.player === player)
+        appointment => appointment.playerId !== playerId
     );
     
     // Calculate speedups based on day type
@@ -2848,8 +3886,7 @@ function performSlotAssign(alliance, player) {
     const newAssignment = {
         start: slotStart,
         end: slotEnd,
-        alliance: alliance,
-        player: player,
+        playerId: playerId,
         speedups: speedupsDisplay,
         truegold: playerObj[TRUEGOLD_PIECES],
         temperedTrueGold: playerObj[TEMPERED_TRUEGOLD] || 0,
@@ -2858,6 +3895,7 @@ function performSlotAssign(alliance, player) {
     schedulerData.assignments[day][role].push(newAssignment);
     
     // Update tracking flags
+    const targetId = playerId;
     const constructDay = schedulerData.constructionKingDay;
     const researchDay = schedulerData.researchKingDay;
     
@@ -2879,32 +3917,34 @@ function performSlotAssign(alliance, player) {
     bootstrap.Modal.getInstance(document.getElementById('slotAssignModal')).hide();
     currentSlotAssignTarget = null;
     
-    updateScheduleTables(schedulerData.assignments);
-    saveSchedulerData(schedulerData);
-    
     const roleLabel = role === 'ministers' ? 'Chief Minister' : 'Noble Advisor';
-    finishManagementAction(`Assigned [${alliance}]${player} to Day ${day} ${roleLabel} (${slotStart}–${slotEnd}).`);
+    finishManagementAction(`Assigned ${getPlayerDisplayName(playerId)} to Day ${day} ${roleLabel} (${slotStart}–${slotEnd}).`);
 }
 
 /**
  * Unassigns a player from a specific slot.
+ * @param {number} day - Day number.
+ * @param {string} role - 'ministers' or 'advisors'.
+ * @param {string} start - Slot start time.
+ * @param {string} playerId - Player ID.
+ * @returns {void}
  */
-function removeAssignment(day, role, start, alliance, player) {
+function removeAssignment(day, role, start, playerId) {
     // Remove from array
     schedulerData.assignments[day][role] = schedulerData.assignments[day][role].filter(
-        a => !(a.start === start && a.alliance === alliance && a.player === player)
+        appointment => !(appointment.start === start && appointment.playerId === playerId)
     );
     
     // We don't necessarily reset the 'ministerAssigned' flag because they might have other slots?
     // Current logic enforces 1 slot per role type generally. 
     // Checking if they have other slots of this type is safer.
     
-    const id = `${player}-${alliance}`;
+    const id = playerId;
     const constructDay = schedulerData.constructionKingDay;
     const researchDay = schedulerData.researchKingDay;
 
     // Helper to check assignment
-    const hasAssig = (d, r) => schedulerData.assignments[d] && schedulerData.assignments[d][r].some(a => a.alliance === alliance && a.player === player);
+    const hasAssig = (d, r) => schedulerData.assignments[d] && schedulerData.assignments[d][r].some(appointment => appointment.playerId === playerId);
 
     const hasDay3 = hasAssig(3, 'ministers');
     const hasDay4Minister = hasAssig(4, 'ministers');
@@ -2937,36 +3977,11 @@ function removeAssignment(day, role, start, alliance, player) {
 
     if (!hasAny) {
         // Re-construct waiting entry and add to all qualifying waiting lists
-        const p = schedulerData.processedPlayers.find(pl => pl.alliance === alliance && pl.player === player);
+        const p = getProcessedPlayerById(playerId);
         if (p) {
-            const waitingPlayer = {
-                alliance: p[ALLIANCE],
-                player: p[PLAYER],
-                speedups: {
-                    soldier: Math.round(p[SOLDIER_TRAINING]),
-                    construction: Math.round(p[CONSTRUCTION]),
-                    research: Math.round(p[RESEARCH])
-                },
-                truegold: Math.round(p[TRUEGOLD_PIECES]),
-                temperedTrueGold: Math.round(p[TEMPERED_TRUEGOLD]) || 0,
-                trueGoldDust: Math.round(p[TRUEGOLD_DUST]) || 0,
-                timeSlots: p.availableTimeRanges.map(r => `${r.start}-${r.end}`).join(', ') || 'No available ranges'
-            };
-            // Add to all waiting lists for which the player qualifies
-            if (p[CONSTRUCTION] >= schedulerData.minDays) {
-                schedulerData.waitingLists[schedulerData.constructionKingDay].push({ ...waitingPlayer });
-            }
-            if (p[RESEARCH] >= schedulerData.minDays) {
-                schedulerData.waitingLists[schedulerData.researchKingDay].push({ ...waitingPlayer });
-            }
-            if (p[SOLDIER_TRAINING] >= schedulerData.minDays) {
-                schedulerData.waitingLists[4].push({ ...waitingPlayer });
-            }
-            // Always add to spillover day waiting list
-            const spilloverDay = [1, 2, 5].find(d => d !== schedulerData.constructionKingDay && d !== schedulerData.researchKingDay);
-            schedulerData.waitingLists[spilloverDay].push({ ...waitingPlayer });
+            addPlayerToQualifiedWaitingLists(p, schedulerData.minDays);
         }
     }
 
-    finishManagementAction(`Removed assignment for [${alliance}]${player}.`);
+    finishManagementAction(`Removed assignment for ${getPlayerDisplayName(playerId)}.`);
 }

@@ -20,7 +20,7 @@ Optional resource columns: `Tempered TrueGold` (construction, 30,000 pts each), 
 
 ## Features
 
-- Import player CSV; add/edit/remove players; recalculate for the current event stage only.
+- Import player CSV; add/edit/remove players; rename players and alliances with the pencil controls; recalculate for the current event stage only. Players and alliances are stored by stable IDs so renames update every schedule, waiting list, message, and export automatically.
 - Copy the CSV column header (tab-separated, for multi-cell spreadsheet paste) straight from the header row, or download a blank CSV.
 - Export the schedule and waiting lists to JSON, Excel (2003 XML), or a standalone HTML file.
 - The exported HTML page includes a sticky day-navigation header (CSS smooth-scroll to each day's anchor) and an Alliance dropdown (default "All") that filters tables, waiting lists, and the copiable message text down to a single alliance, re-compacting the copy segments to ≤10 lines each.

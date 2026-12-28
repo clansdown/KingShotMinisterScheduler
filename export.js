@@ -318,9 +318,7 @@ function exportToHtml() {
         var appointments = schedulerData.assignments[dayNum] && schedulerData.assignments[dayNum][role];
         if (appointments && appointments.length > 0) {
             var modalId = 'day' + dayNum + (role === 'ministers' ? 'Minister' : 'Advisor') + 'MessagesModal';
-            exportMessageData[modalId] = appointments.map(function(appointment) {
-                return appointment.start + ' [' + appointment.alliance + ']' + appointment.player;
-            });
+            exportMessageData[modalId] = appointments.map(formatAppointmentLine);
         }
     }
     addExportMessageData(1, 'ministers');

@@ -9,9 +9,9 @@
     <script>document.documentElement.setAttribute('data-bs-theme', 'dark');</script>
     <script src="storage.js?v=2"></script>
     <script src="utils.js?v=2"></script>
-    <script src="parse.js?v=2"></script>
-    <script src="calculator.js?v=3"></script>
-    <script src="export.js?v=2"></script>
+    <script src="parse.js?v=3"></script>
+    <script src="calculator.js?v=6"></script>
+    <script src="export.js?v=3"></script>
 
     <style>
         body { font-family: Arial, sans-serif; margin: 20px; }
@@ -36,6 +36,17 @@
             top: 90px;
             background-color: var(--bs-body-bg);
             z-index: 1;
+        }
+        .btn-icon {
+            --bs-btn-color: var(--bs-body-color);
+            --bs-btn-bg: transparent;
+            --bs-btn-border-color: transparent;
+            --bs-btn-hover-color: var(--bs-body-color);
+            --bs-btn-hover-bg: var(--bs-secondary-bg);
+            --bs-btn-hover-border-color: transparent;
+            --bs-btn-active-color: var(--bs-body-color);
+            --bs-btn-active-bg: var(--bs-tertiary-bg);
+            --bs-btn-active-border-color: transparent;
         }
     </style>
 </head>
@@ -438,6 +449,8 @@
     <ol id="filteredUsersList"></ol>
 </div>
 
+<div id="allianceSection" class="day-section mt-5" style="display: none;"></div>
+
 <div id="playerInfoSection" class="day-section mt-5" style="display: none;"></div>
 
     <!-- Add Player Modal -->
@@ -452,8 +465,9 @@
                     <form id="addPlayerForm">
                         <div class="row mb-3">
                             <div class="col-md-6">
-                                <label class="form-label">Alliance</label>
-                                <input type="text" class="form-control" name="alliance" required>
+                                <label class="form-label" for="playerAllianceSelect">Alliance</label>
+                                <select class="form-select" name="allianceId" id="playerAllianceSelect" onchange="handleAllianceSelectChange()"></select>
+                                <input type="text" class="form-control mt-2" name="newAllianceName" id="newAllianceNameInput" placeholder="New alliance name" aria-label="New alliance name" style="display: none;">
                             </div>
                             <div class="col-md-6">
                                 <label class="form-label">Player Name</label>
@@ -537,6 +551,27 @@
         </div>
     </div>
 
+    <!-- Rename Modal -->
+    <div class="modal fade" id="renameEntityModal" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="renameEntityModalTitle">Rename</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body">
+                    <label class="form-label" for="renameEntityInput" id="renameEntityLabel">Name</label>
+                    <input type="text" class="form-control" id="renameEntityInput">
+                    <div class="form-text text-muted" id="renameEntityHelp"></div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                    <button type="button" class="btn btn-primary" id="renameEntitySaveBtn" onclick="submitRenameEntity()">Save</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Assign/Reassign Modal -->
     <div class="modal fade" id="assignmentModal" tabindex="-1" aria-hidden="true">
         <div class="modal-dialog modal-lg">
@@ -607,6 +642,11 @@
                     <div class="form-check mb-3">
                         <input class="form-check-input" type="checkbox" id="slotAssignExcludeAssigned" checked onchange="populateSlotAssignPlayerList()">
                         <label class="form-check-label" for="slotAssignExcludeAssigned">Exclude players already assigned this day</label>
+                    </div>
+                    <div class="input-group mb-3">
+                        <span class="input-group-text">Filter</span>
+                        <input type="text" class="form-control" id="slotAssignFilterInput" placeholder="Filter by player or alliance..." aria-label="Filter players" autocomplete="off">
+                        <button class="btn btn-outline-secondary" type="button" id="slotAssignClearFilter">Clear</button>
                     </div>
                     <div id="slotAssignPlayerList" class="list-group" style="max-height: 400px; overflow-y: auto;">
                         <!-- Populated by JS -->

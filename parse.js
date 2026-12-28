@@ -1,7 +1,7 @@
 /**
- * @typedef {Object} PlayerObject
+ * @typedef {Object} ParsedPlayer
  * @property {string} player - Player's name.
- * @property {string} alliance - Player's alliance name.
+ * @property {string} alliance - Player's alliance name (unresolved input text).
  * @property {number} [generalSpeedups] - Number of general speedups (converted to number).
  * @property {string} [generalUsedFor] - Comma-separated categories for general speedups.
  * @property {number} soldierTraining - Base soldier training speedups (converted to number).
@@ -340,7 +340,7 @@ function normalizeHeader(header) {
 /**
  * Parses a CSV text into an array of objects, handling quoted fields and auto-detecting delimiter (comma or tab).
  * @param {string} csvText - The raw CSV text from the file.
- * @returns {{players: Array<PlayerObject>, errors: Array<string>}} Object containing array of player objects and array of error strings.
+ * @returns {{players: Array<ParsedPlayer>, errors: Array<string>}} Object containing array of player objects and array of error strings.
  */
 function parseCsvToObjects(csvText) {
     const lines = csvText.split('\n').filter(line => line.trim() !== '');
